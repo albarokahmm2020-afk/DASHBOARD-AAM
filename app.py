@@ -6208,16 +6208,27 @@ elif main_section=="Report":
         _monthly_metric_cols[3].metric("Deviasi",f"{monthly_deviation:,.0f}")
 
         st.markdown("##### Program PUSH")
+        _monthly_push_config_month=globals().get(
+            "_selection_push_month",
+            MONTHS.get(int(st.session_state.get("push_month_tab_idx",pd.Timestamp.now().month-1))+1,MONTHS[int(monthly_month)]),
+        )
+        _monthly_programs_source=globals().get(
+            "programs",
+            settings.get("programs_by_month",{}).get(_monthly_push_config_month,settings.get("programs",PROGRAMS)),
+        )
+        _monthly_programs=[program for program in _monthly_programs_source if program in PROGRAMS]
+        st.caption(
+            f"Program dan seluruh filternya mengikuti Summary Program Push · {_monthly_push_config_month}. "
+            f"Gross Sales dan POT di atas tetap mengikuti bulan report yang dipilih."
+        )
         _monthly_push_rows=[]
-        _monthly_name=MONTHS[int(monthly_month)]
-        for _monthly_program in PROGRAMS:
+        for _monthly_program in _monthly_programs:
             _monthly_selected={"year":[],"month":[],"principal_name":[],"principal":[],"channel_group":[],"business_group":[],"product_code":[],"product":[],"metric":"Total Relasi Beli Transaksi"}
-            _monthly_selected=apply_active_program_config(_monthly_program,_monthly_selected,config_month=_monthly_name)
-            _monthly_selected["year"]=[str(int(monthly_year))]
-            _monthly_selected["month"]=[_monthly_name]
-            _monthly_selected["business_group"]=monthly_business_groups
+            _monthly_selected=apply_active_program_config(
+                _monthly_program,_monthly_selected,config_month=_monthly_push_config_month,
+            )
             _monthly_scoped,_monthly_actual,_monthly_program_target,_monthly_achievement,_monthly_dev,_=calculate_program_kpi(_monthly_program,_monthly_selected)
-            _monthly_push_rows.append({"Nama Program":program_label(_monthly_program,month=_monthly_name),"Metric":_monthly_selected["metric"],"TGT":_monthly_program_target or 0,"ACT":_monthly_actual or 0,"A/T":_monthly_achievement,"Dev":_monthly_dev or 0})
+            _monthly_push_rows.append({"Nama Program":program_label(_monthly_program,month=_monthly_push_config_month),"Metric":_monthly_selected["metric"],"TGT":_monthly_program_target or 0,"ACT":_monthly_actual or 0,"A/T":_monthly_achievement,"Dev":_monthly_dev or 0})
         _monthly_push_table=pd.DataFrame([{key:value for key,value in row.items() if key!="Metric"} for row in _monthly_push_rows])
         _streamlit_dataframe(_performance_report_table(_monthly_push_table),width="stretch",hide_index=True,height=_monthly_report_table_height(_monthly_push_table),column_config={"TGT":st.column_config.NumberColumn(format="%,.0f"),"ACT":st.column_config.NumberColumn(format="%,.0f"),"A/T":st.column_config.NumberColumn(format="%.1f%%"),"Dev":st.column_config.NumberColumn(format="%,.0f")})
 
@@ -6460,7 +6471,7 @@ elif main_section=="Report":
                 f"A/T :  {monthly_achievement:.0f}%" if monthly_achievement is not None else "A/T :  —",
                 f"Dev : {_monthly_compact_number(monthly_deviation)}",
                 "",
-                "PROGRAM PUSH :",
+                f"PROGRAM PUSH (mengikuti Summary { _monthly_push_config_month }) :",
                 "Nama Program /TGT/ACT/A/t/Dev",
             ]
             for _monthly_row in _monthly_push_rows:
