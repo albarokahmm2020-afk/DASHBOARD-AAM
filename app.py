@@ -1812,18 +1812,16 @@ def _normalize_principal_target_allocations(allocations, seller_adjustments=None
     for seller,target_total in requested.items():
         if seller in desired.index:
             desired.loc[seller]=max(0,int(target_total))
-    desired=desired.clip(lower=0)
-    desired=desired.where(desired<=seller_capacity,seller_capacity).astype("int64")
-    requested_sum=int(sum(requested.values()))
-    adjustment_auto_balanced=False
-    difference=grand_total-int(desired.sum())
-    kacab_residual=max(0,difference)
-    if difference<0:
-        reductions=_allocate_integer_capped(-difference,desired,desired)
-        desired=desired.sub(reductions,fill_value=0).astype("int64")
-        kacab_residual=0
-        adjustment_auto_balanced=True
-    if kacab_residual: adjustment_auto_balanced=True
+    desired=desired.clip(lower=0).astype("int64")
+    _over_capacity=desired[desired>seller_capacity]
+    if not _over_capacity.empty:
+        details=", ".join(f"{seller} ({int(value):,} diminta; kapasitas histori {int(seller_capacity[seller]):,})" for seller,value in _over_capacity.items())
+        raise ValueError("Target akhir melebihi kapasitas Principal ID yang memiliki histori tiga bulan: "+details)
+    requested_sales_total=int(desired.sum())
+    if requested_sales_total>grand_total:
+        raise ValueError(f"Jumlah target akhir Sales Person melebihi total Target HO sebesar {requested_sales_total-grand_total:,}. Kurangi target akhir Sales Person.")
+    kacab_residual=grand_total-requested_sales_total
+    adjustment_auto_balanced=bool(kacab_residual)
     def fallback_by_history():
         result["TARGET_CABANG"]=0
         for fallback_pid,fallback_indices in groups:
@@ -1842,34 +1840,66 @@ def _normalize_principal_target_allocations(allocations, seller_adjustments=None
         for column in ["TARGET_PRINCIPAL","TARGET_BREAKDOWN","ADJUST_TARGET","TARGET_SALESPERSON","TARGET_CABANG"]:
             if column in result.columns: result[column]=pd.to_numeric(result[column],errors="coerce").fillna(0).round().astype("int64")
         return result
-    remaining=desired.astype("int64").to_dict()
-    allocation_sellers=list(sellers)+["KACAB"]
-    remaining["KACAB"]=int(grand_total)
-    # Assign restrictive Principals first; each seller's final total stays exact.
-    ordered=sorted(groups,key=lambda entry:len(set(seller_values.loc[entry[1]])))
-    principal_seller={}
-    for pid,indices in ordered:
-        total=principal_totals[pid]
-        seller_weights=history_weights.loc[indices].groupby(seller_values.loc[indices]).sum()
-        available=list(seller_weights.index)
-        if "KACAB" not in available: available.append("KACAB")
-        weights=pd.Series([float(seller_weights.get(seller,0)) for seller in allocation_sellers],index=range(len(allocation_sellers)))
-        if float(weights.sum())<=0:
-            weights=pd.Series([float(history_weights.loc[indices][seller_values.loc[indices].eq(seller)].sum()) for seller in allocation_sellers],index=range(len(allocation_sellers)))
-        if float(weights.sum())<=0:
-            weights=pd.Series([float(base.loc[indices][seller_values.loc[indices].eq(seller)].sum()) for seller in allocation_sellers],index=range(len(allocation_sellers)))
-        if float(weights.sum())<=0:
-            weights=pd.Series([1.0 if seller in available and seller!="KACAB" else 0.0 for seller in allocation_sellers],index=range(len(allocation_sellers)))
-        capacities=[remaining.get(seller,0) if seller in available else 0 for seller in allocation_sellers]
-        try: seller_shares=_allocate_integer_capped(total,weights,capacities)
-        except ArithmeticError:
-            return fallback_by_history()
-        principal_seller[pid]={seller:int(seller_shares.iloc[index]) for index,seller in enumerate(allocation_sellers) if int(seller_shares.iloc[index])>0 or seller in available}
-        for seller,amount in principal_seller[pid].items(): remaining[seller]-=amount
-    unallocated={seller:amount for seller,amount in remaining.items() if seller!="KACAB" and amount>0}
-    if unallocated:
-        adjustment_auto_balanced=True
-        result.attrs["adjustment_limited"]=True
+    # Allocate each Sales Person target to their own historical Principal IDs.
+    principal_ids=[pid for pid,_ in groups]
+    source_node=0; seller_start=1; principal_start=seller_start+len(sellers); sink_node=principal_start+len(principal_ids)
+    graph=[[] for _ in range(sink_node+1)]
+    def add_flow_edge(origin,destination,capacity):
+        forward=[destination,len(graph[destination]),int(capacity),int(capacity)]
+        reverse=[origin,len(graph[origin]),0,0]
+        graph[origin].append(forward); graph[destination].append(reverse)
+        return forward
+    source_edges={seller:add_flow_edge(source_node,seller_start+index,int(desired.get(seller,0))) for index,seller in enumerate(sellers)}
+    pid_node={pid:principal_start+index for index,pid in enumerate(principal_ids)}
+    assignment_edges={}
+    for seller_index,seller in enumerate(sellers):
+        eligible=[]
+        for pid,indices in groups:
+            row_sellers=seller_values.loc[indices]
+            weight=float(history_weights.loc[indices][row_sellers.eq(seller)].sum())
+            if weight>0 and principal_totals[pid]>0: eligible.append((pid,weight))
+        for pid,weight in sorted(eligible,key=lambda entry:(-entry[1],str(entry[0]))):
+            assignment_edges[(seller,pid)]=add_flow_edge(seller_start+seller_index,pid_node[pid],min(int(desired.get(seller,0)),principal_totals[pid]))
+    for pid,indices in groups:
+        add_flow_edge(pid_node[pid],sink_node,principal_totals[pid])
+    flow=0
+    while flow<requested_sales_total:
+        level=[-1]*len(graph); level[source_node]=0; queue=[source_node]
+        for node in queue:
+            for edge in graph[node]:
+                if edge[2]>0 and level[edge[0]]<0:
+                    level[edge[0]]=level[node]+1; queue.append(edge[0])
+        if level[sink_node]<0: break
+        edge_cursor=[0]*len(graph)
+        def send_flow(node,amount):
+            if node==sink_node: return amount
+            while edge_cursor[node]<len(graph[node]):
+                edge=graph[node][edge_cursor[node]]
+                if edge[2]>0 and level[edge[0]]==level[node]+1:
+                    pushed=send_flow(edge[0],min(amount,edge[2]))
+                    if pushed:
+                        edge[2]-=pushed; graph[edge[0]][edge[1]][2]+=pushed
+                        return pushed
+                edge_cursor[node]+=1
+            return 0
+        while flow<requested_sales_total:
+            pushed=send_flow(source_node,requested_sales_total-flow)
+            if not pushed: break
+            flow+=pushed
+    if flow<requested_sales_total:
+        deficits=[]
+        for seller,edge in source_edges.items():
+            missing=int(edge[2])
+            if missing: deficits.append(f"{seller} {missing:,}")
+        raise ValueError("Target akhir belum dapat dibagikan persis ke Principal ID sesuai histori tiga bulan: "+", ".join(deficits[:12])+". Turunkan target Sales Person yang tidak memiliki kapasitas histori.")
+    principal_seller={pid:{} for pid in principal_ids}
+    for (seller,pid),edge in assignment_edges.items():
+        allocated=int(edge[3]-edge[2])
+        if allocated: principal_seller[pid][seller]=allocated
+    for pid,indices in groups:
+        assigned=sum(principal_seller.get(pid,{}).values())
+        kacab_share=principal_totals[pid]-assigned
+        if kacab_share>0: principal_seller[pid]["KACAB"]=kacab_share
     kacab_rows=[]
     for pid,indices in groups:
         row_sellers=seller_values.loc[indices]
@@ -3885,8 +3915,8 @@ if main_section=="Breakdown Target":
                     try:
                         _bt_final_allocations=_normalize_principal_target_allocations(_bt_base_allocations,_bt_seller_adjustments)
                     except Exception as _bt_adjust_error:
-                        st.error(f"Adjust Target gagal dibagikan: {_bt_adjust_error}")
-                        st.stop()
+                        st.error(f"Target akhir belum dapat dibagikan persis: {_bt_adjust_error}")
+                        _bt_final_allocations=_bt_base_allocations.copy()
                     if _bt_final_allocations.attrs.get("adjustment_limited"):
                         st.warning("Sebagian Target Total Sales Person tidak dapat dipenuhi pada kombinasi histori Principal ID yang tersedia. Sisanya otomatis masuk ke KACAB; total target tiap Principal tetap sama dengan HO.")
                     if _bt_final_allocations.attrs.get("adjustment_auto_balanced"):
@@ -3939,7 +3969,11 @@ if main_section=="Breakdown Target":
                         st.session_state["_bt_seller_adjustments"]=_bt_seller_adjustments
                         st.rerun()
                     st.session_state["_bt_seller_adjustments"]=_bt_seller_adjustments
-                    _bt_edited=_normalize_principal_target_allocations(_bt_base_allocations,_bt_seller_adjustments)
+                    try:
+                        _bt_edited=_normalize_principal_target_allocations(_bt_base_allocations,_bt_seller_adjustments)
+                    except Exception as _bt_adjust_error:
+                        st.error(f"Target akhir belum dapat dibagikan persis: {_bt_adjust_error}")
+                        _bt_edited=_bt_base_allocations.copy()
                     st.session_state["_bt_allocations"]=_bt_edited
                     _bt_total_cols=st.columns(4)
                     _bt_total_cols[0].metric("Total Target Cabang setelah breakdown",f"{_bt_summary['Hasil Breakdown'].sum():,.0f}")
