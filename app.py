@@ -3931,7 +3931,8 @@ if main_section=="Breakdown Target":
                 st.caption("Rata-rata 3 bulan dihitung dari total penjualan positif tiga bulan sebelum periode target, dibagi 3. Target adalah total TARGET_CABANG hasil breakdown setelah penyesuaian.")
                 st.dataframe(_bt_salesperson_summary,width="stretch",hide_index=True,
                     column_config={
-                        "AVG_3_BULAN":st.column_config.NumberColumn("Avg Penjualan 3 Bulan",format="%,.0f"),
+                        "Sales Person Title":st.column_config.TextColumn("Sales Person Title",pinned=True,width="medium"),
+                        "AVG_3_BULAN":st.column_config.NumberColumn("Avg Penjualan 3 Bulan",format="%,.0f",pinned=True,width="medium"),
                         "TARGET_BREAKDOWN":st.column_config.NumberColumn("Target Breakdown",format="%,.0f"),
                         "Selisih Target vs Avg 3 Bulan":st.column_config.NumberColumn("Selisih Target vs Avg 3 Bulan",format="%,.0f"),
                         "Target vs Avg 3 Bulan (%)":st.column_config.NumberColumn("Target / Avg 3 Bulan (%)",format="%.1f%%"),
