@@ -3890,7 +3890,7 @@ if main_section=="Breakdown Target":
                     if _bt_final_allocations.attrs.get("adjustment_limited"):
                         st.warning("Sebagian Target Total Sales Person tidak dapat dipenuhi pada kombinasi histori Principal ID yang tersedia. Sisanya otomatis masuk ke KACAB; total target tiap Principal tetap sama dengan HO.")
                     if _bt_final_allocations.attrs.get("adjustment_auto_balanced"):
-                        st.info("Sisa target otomatis ditambahkan ke Sales Person yang masih memiliki kapasitas pada Principal ID terkait, mengikuti kontribusi histori tiga bulan. Total Target Cabang tetap sama dengan total target yang diplot.")
+                        st.info("Sisa target cabang yang tidak teralokasi kepada Sales Person masuk ke KACAB. Total Target Cabang tetap sama dengan total target yang diplot.")
                     _bt_expected_pid_targets=_bt_targets.copy()
                     _bt_expected_pid_targets["_PID_CHECK"]=_bt_expected_pid_targets["PRINCIPLE ID"].astype("string").str.strip().str.casefold()
                     _bt_expected_pid_targets["_TARGET_HO_CHECK"]=pd.to_numeric(_bt_expected_pid_targets["TARGET_PRINCIPAL"],errors="coerce").fillna(0).round().astype("int64")
@@ -3905,11 +3905,9 @@ if main_section=="Breakdown Target":
                     if not _bt_target_mismatch.empty:
                         st.error("Target Cabang belum sama dengan Target HO pada Principal ID berikut. Sistem hanya dapat membagikan target ke Sales Person yang memiliki histori 3 bulan pada Principal ID yang sama.")
                         st.dataframe(_bt_target_mismatch[["PRINCIPLE_ID","TARGET_HO","TARGET_CABANG","SELISIH_HO_VS_CABANG"]],width="stretch",height=min(320,42+len(_bt_target_mismatch)*34),hide_index=True)
-                        st.stop()
                     _bt_final_branch_total=int(pd.to_numeric(_bt_final_allocations["TARGET_CABANG"],errors="coerce").fillna(0).sum())
                     if _bt_final_branch_total!=int(_bt_input_total):
-                        st.error(f"Total Target Cabang setelah Adjust ({_bt_final_branch_total:,}) harus sama dengan total target yang diplot ({int(_bt_input_total):,}). Hasil tidak dapat diproses.")
-                        st.stop()
+                        st.error(f"Total Target Cabang setelah Adjust ({_bt_final_branch_total:,}) harus sama dengan total target yang diplot ({int(_bt_input_total):,}). Summary tetap ditampilkan; hasil file mentah tidak akan diproses sebelum total cocok.")
                     _bt_summary=_build_breakdown_seller_summary(_bt_scope,_bt_base_allocations,int(_bt_year),int(_bt_month),_bt_selected_bg)
                     _bt_final_summary=_build_breakdown_seller_summary(_bt_scope,_bt_final_allocations,int(_bt_year),int(_bt_month),_bt_selected_bg)
                     st.markdown("#### Summary hasil breakdown per Sales Person Title")
