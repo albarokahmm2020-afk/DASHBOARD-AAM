@@ -1805,7 +1805,7 @@ def _normalize_principal_target_allocations(allocations, seller_adjustments=None
         for seller,adjustment in requested.items():
             mask=seller_values.eq(seller)
             if mask.any() and adjustment:
-                fallback_weights.loc[mask]=(fallback_weights.loc[mask]+_allocate_integer_amount(adjustment.abs(),history_weights.loc[mask])).clip(lower=0)
+                fallback_weights.loc[mask]=(fallback_weights.loc[mask]+_allocate_integer_amount(abs(adjustment),history_weights.loc[mask])).clip(lower=0)
         for pid,indices in groups:
             weights=fallback_weights.loc[indices]
             if float(weights.sum())<=0: weights=history_weights.loc[indices]
