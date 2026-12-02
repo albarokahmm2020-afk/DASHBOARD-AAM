@@ -1779,7 +1779,7 @@ def _allocate_integer_capped(total, weights, capacities):
     return pd.Series(result,index=labels,dtype="int64")
 
 def _normalize_principal_target_allocations(allocations, seller_adjustments=None):
-    """Apply exact seller-total adjustments while preserving every Principal total."""
+    """Apply exact seller target totals while preserving every Principal total."""
     result=allocations.copy()
     base=pd.to_numeric(result["TARGET_BREAKDOWN"],errors="coerce").fillna(0).round().clip(lower=0).astype("int64")
     row_adjust=pd.to_numeric(result["ADJUST_TARGET"],errors="coerce").fillna(0).round().astype("int64")
@@ -1800,45 +1800,18 @@ def _normalize_principal_target_allocations(allocations, seller_adjustments=None
         vals=pd.to_numeric(result.loc[indices,"TARGET_PRINCIPAL"],errors="coerce").fillna(0)
         principal_totals[pid]=int(math.floor(abs(float(vals.iloc[0]))+0.5)) if not vals.empty else 0
     grand_total=sum(principal_totals.values())
-    def weighted_fallback():
-        fallback_weights=history_weights.copy()
-        for seller,adjustment in requested.items():
-            mask=seller_values.eq(seller)
-            if mask.any() and adjustment:
-                fallback_weights.loc[mask]=(fallback_weights.loc[mask]+_allocate_integer_amount(abs(adjustment),history_weights.loc[mask])).clip(lower=0)
-        for pid,indices in groups:
-            weights=fallback_weights.loc[indices]
-            if float(weights.sum())<=0: weights=history_weights.loc[indices]
-            if float(weights.sum())<=0: weights=base.loc[indices]
-            if float(weights.sum())<=0: weights=pd.Series(1.0,index=indices)
-            result.loc[indices,"TARGET_CABANG"]=_allocate_integer_amount(principal_totals[pid],weights)
-            if "TARGET_SALESPERSON" in result.columns:
-                seller_totals=result.loc[indices].groupby(seller_values.loc[indices])["TARGET_CABANG"].sum()
-                for seller,total in seller_totals.items(): result.loc[indices[seller_values.loc[indices].eq(seller)],"TARGET_SALESPERSON"]=int(total)
-        result["ADJUST_TARGET_SALESPERSON"]=(pd.to_numeric(result["TARGET_CABANG"],errors="coerce").fillna(0)-base).astype("int64")
-        result.attrs["adjustment_limited"]=True
-        for column in ["TARGET_PRINCIPAL","TARGET_BREAKDOWN","ADJUST_TARGET","TARGET_SALESPERSON","TARGET_CABANG"]:
-            if column in result.columns: result[column]=pd.to_numeric(result[column],errors="coerce").fillna(0).round().astype("int64")
-        return result
     desired=base_seller.copy()
-    for seller,adjustment in requested.items():
-        if seller in desired.index: desired.loc[seller]+=adjustment
-    negative=desired[desired<0]
-    if not negative.empty:
-        return weighted_fallback()
+    for seller,target_total in requested.items():
+        if seller in desired.index:
+            if target_total<0:
+                raise ValueError(f"Target akhir untuk {seller} tidak boleh negatif.")
+            desired.loc[seller]=target_total
     difference=grand_total-int(desired.sum())
-    balancing=[seller for seller in sellers if not requested.get(seller,0) and int(base_seller.get(seller,0))>0]
-    if difference and not balancing:
-        return weighted_fallback()
-    if difference>0:
-        shares=_allocate_integer_amount(difference,base_seller.reindex(balancing,fill_value=0))
-        for seller,amount in shares.items(): desired.loc[seller]+=int(amount)
-    elif difference<0:
-        reduce_total=-difference
-        capacities=[int(desired.loc[seller]) for seller in balancing]
-        try: reductions=_allocate_integer_capped(reduce_total,base_seller.reindex(balancing,fill_value=0),capacities)
-        except ArithmeticError: return weighted_fallback()
-        for seller,amount in reductions.items(): desired.loc[seller]-=int(amount)
+    if difference:
+        raise ValueError(
+            f"Jumlah Target Akhir Sales Person berbeda {difference:+,} dari total target HO/Principal. "
+            "Sesuaikan target tiap Sales Person sampai totalnya sama."
+        )
     remaining=desired.astype("int64").to_dict()
     # Assign restrictive Principals first; each seller's final total stays exact.
     ordered=sorted(groups,key=lambda entry:len(set(seller_values.loc[entry[1]])))
@@ -1856,7 +1829,8 @@ def _normalize_principal_target_allocations(allocations, seller_adjustments=None
             weights=pd.Series([1.0 if seller in available else 0.0 for seller in sellers],index=range(len(sellers)))
         capacities=[remaining[seller] if seller in available else 0 for seller in sellers]
         try: seller_shares=_allocate_integer_capped(total,weights,capacities)
-        except ArithmeticError: return weighted_fallback()
+        except ArithmeticError as exc:
+            raise ValueError(f"Target total yang diminta tidak dapat dibagi ke Principal ID {pid} sesuai histori tiga bulan. Periksa kembali target per Sales Person.") from exc
         principal_seller[pid]={seller:int(seller_shares.iloc[index]) for index,seller in enumerate(sellers) if int(seller_shares.iloc[index])>0 or seller in available}
         for seller,amount in principal_seller[pid].items(): remaining[seller]-=amount
     unallocated={seller:amount for seller,amount in remaining.items() if amount}
@@ -3834,6 +3808,10 @@ if main_section=="Breakdown Target":
                 else:
                     _bt_edited=st.data_editor(_bt_alloc,key="bt_adjust_allocations",hide_index=True,width="stretch",height=440,disabled=[c for c in _bt_alloc.columns if c!="ADJUST_TARGET"],column_config={"ADJUST_TARGET":st.column_config.NumberColumn("Adjust Target",step=1,format="%,.0f"),"KONTRIBUSI_SALESPERSON_%":st.column_config.NumberColumn("Kontribusi Sales Person (%)",format="%.1f%%"),"TARGET_SALESPERSON":st.column_config.NumberColumn("Target Sales Person",format="%,.0f"),"KONTRIBUSI_CHANNEL_%":st.column_config.NumberColumn("Kontribusi Channel (%)",format="%.1f%%")})
                     _bt_base_allocations=_normalize_principal_target_allocations(_bt_edited,{})
+                    if st.session_state.get("_bt_adjust_mode")!="absolute_target_v1":
+                        st.session_state.pop("_bt_seller_adjustments",None)
+                        st.session_state.pop("bt_seller_summary_adjust",None)
+                        st.session_state["_bt_adjust_mode"]="absolute_target_v1"
                     _bt_seller_adjustments=st.session_state.get("_bt_seller_adjustments",{})
                     try:
                         _bt_final_allocations=_normalize_principal_target_allocations(_bt_base_allocations,_bt_seller_adjustments)
@@ -3852,28 +3830,28 @@ if main_section=="Breakdown Target":
                     _bt_summary=_build_breakdown_seller_summary(_bt_scope,_bt_base_allocations,int(_bt_year),int(_bt_month),_bt_selected_bg)
                     _bt_final_summary=_build_breakdown_seller_summary(_bt_scope,_bt_final_allocations,int(_bt_year),int(_bt_month),_bt_selected_bg)
                     st.markdown("#### Summary hasil breakdown per Sales Person Title")
-                    st.caption("Adjust Target mengubah TARGET_CABANG per Sales Person dan Principal ID. TARGET_REKOMENDASI_HO tetap; jumlah adjustment otomatis diimbangi agar total cabang tetap sama dengan HO.")
-                    _bt_summary["Adjust Target"]=_bt_summary["Sales Person Title"].map(_bt_seller_adjustments).fillna(0.0)
+                    st.caption("Masukkan Target Total akhir yang diinginkan untuk setiap Sales Person. Pembagian ke Principal ID dan channel mengikuti rata-rata penjualan tiga bulan pada kombinasi masing-masing. Jumlah seluruh Target Total harus sama dengan total target HO.")
+                    _bt_summary["Target Total Diinginkan"]=_bt_summary["Sales Person Title"].map(_bt_seller_adjustments).fillna(_bt_summary["Hasil Breakdown"])
                     _bt_final_totals=_bt_final_summary.set_index("Sales Person Title")["Hasil Breakdown"].to_dict()
                     _bt_summary["Total Setelah Adjust"]=_bt_summary["Sales Person Title"].map(_bt_final_totals).fillna(0.0)
                     _bt_base_totals=_bt_summary.set_index("Sales Person Title")["Hasil Breakdown"].to_dict()
                     _bt_summary["Adjust Target Efektif"]=_bt_summary.apply(lambda row:row["Total Setelah Adjust"]-_bt_base_totals.get(row["Sales Person Title"],0),axis=1)
-                    _bt_balance_rows=_bt_summary[(pd.to_numeric(_bt_summary["Adjust Target Efektif"],errors="coerce")-pd.to_numeric(_bt_summary["Adjust Target"],errors="coerce")).abs()>0]
-                    if not _bt_balance_rows.empty:
-                        st.info("Penyesuaian bersih diimbangi otomatis pada Sales Person lain agar total TARGET_CABANG tetap sama dengan TARGET_REKOMENDASI_HO. Lihat kolom Adjust Target Efektif.")
+                    _bt_target_total_mismatch=float(_bt_summary["Target Total Diinginkan"].sum())-float(_bt_input_total)
+                    if abs(_bt_target_total_mismatch)>0.5:
+                        st.warning(f"Total Target Akhir berbeda {_bt_target_total_mismatch:+,.0f} dari total target HO. Sesuaikan input sebelum hasil dapat digunakan.")
                     _bt_summary["Growth vs Avg 3 Month"]=((_bt_summary["Total Setelah Adjust"]/_bt_summary["Avg 3 Month"]-1)*100).where(_bt_summary["Avg 3 Month"]>0)
                     _bt_month_comparison_columns=[]
                     for _bt_actual_col in [column for column in _bt_summary.columns if column.startswith("Actual Sales Gross ")]:
                         _bt_month_name=_bt_actual_col.removeprefix("Actual Sales Gross ")
                         _bt_month_comparison_columns.extend([_bt_actual_col,f"A/T {_bt_month_name}"])
-                    _bt_summary_columns=["Sales Person Title","Avg 3 Month",*_bt_month_comparison_columns,"Hasil Breakdown","Growth vs Avg 3 Month","Adjust Target","Adjust Target Efektif","Total Setelah Adjust"]
+                    _bt_summary_columns=["Sales Person Title","Avg 3 Month",*_bt_month_comparison_columns,"Hasil Breakdown","Growth vs Avg 3 Month","Target Total Diinginkan","Adjust Target Efektif","Total Setelah Adjust"]
                     _bt_summary=_bt_summary[_bt_summary_columns]
-                    _bt_summary_config={column:st.column_config.NumberColumn(column,step=1 if column=="Adjust Target" else None,format="%,.0f") for column in ["Avg 3 Month",*[column for column in _bt_summary.columns if column.startswith("Actual Sales Gross ")],"Hasil Breakdown","Adjust Target","Adjust Target Efektif","Total Setelah Adjust"]}
+                    _bt_summary_config={column:st.column_config.NumberColumn(column,step=1 if column=="Target Total Diinginkan" else None,format="%,.0f") for column in ["Avg 3 Month",*[column for column in _bt_summary.columns if column.startswith("Actual Sales Gross ")],"Hasil Breakdown","Target Total Diinginkan","Adjust Target Efektif","Total Setelah Adjust"]}
                     _bt_summary_config.update({column:st.column_config.NumberColumn(column,format="%.1f%%") for column in _bt_summary.columns if column.startswith("A/T ") or column=="Growth vs Avg 3 Month"})
-                    _bt_summary_edited=st.data_editor(_bt_summary,key="bt_seller_summary_adjust",hide_index=True,width="stretch",height=300,num_rows="fixed",disabled=[column for column in _bt_summary.columns if column!="Adjust Target"],column_config=_bt_summary_config)
+                    _bt_summary_edited=st.data_editor(_bt_summary,key="bt_seller_summary_adjust",hide_index=True,width="stretch",height=300,num_rows="fixed",disabled=[column for column in _bt_summary.columns if column!="Target Total Diinginkan"],column_config=_bt_summary_config)
                     _bt_seller_adjustments={}
                     for _,_bt_summary_row in _bt_summary_edited.iterrows():
-                        _bt_adjust_value=pd.to_numeric(_bt_summary_row["Adjust Target"],errors="coerce")
+                        _bt_adjust_value=pd.to_numeric(_bt_summary_row["Target Total Diinginkan"],errors="coerce")
                         _bt_seller_adjustments[str(_bt_summary_row["Sales Person Title"])]=0 if pd.isna(_bt_adjust_value) else int(math.floor(abs(float(_bt_adjust_value))+0.5))*(1 if float(_bt_adjust_value)>=0 else -1)
                     if _bt_seller_adjustments!=st.session_state.get("_bt_seller_adjustments",{}):
                         st.session_state["_bt_seller_adjustments"]=_bt_seller_adjustments
@@ -3883,9 +3861,9 @@ if main_section=="Breakdown Target":
                     st.session_state["_bt_allocations"]=_bt_edited
                     _bt_total_cols=st.columns(4)
                     _bt_total_cols[0].metric("Total hasil breakdown",f"{_bt_summary['Hasil Breakdown'].sum():,.0f}")
-                    _bt_total_cols[1].metric("Total adjust",f"{_bt_summary['Adjust Target'].sum():,.0f}")
+                    _bt_total_cols[1].metric("Total Target Akhir input",f"{_bt_summary['Target Total Diinginkan'].sum():,.0f}")
                     _bt_total_cols[2].metric("Total setelah adjust",f"{_bt_summary['Total Setelah Adjust'].sum():,.0f}")
-                    _bt_total_cols[3].metric("Selisih dari target input",f"{_bt_input_total-_bt_summary['Total Setelah Adjust'].sum():,.0f}")
+                    _bt_total_cols[3].metric("Selisih total target HO",f"{_bt_input_total-_bt_summary['Total Setelah Adjust'].sum():,.0f}")
                     _bt_fallback_ids=st.session_state.get("_bt_fallback_ids",[])
                     if _bt_fallback_ids:
                         st.info(f"{len(_bt_fallback_ids):,} Principal ID tanpa kontribusi khusus memakai bobot gabungan Business Group: {', '.join(_bt_fallback_ids[:20])}{'…' if len(_bt_fallback_ids)>20 else ''}. Total target tetap dibagikan penuh.")
