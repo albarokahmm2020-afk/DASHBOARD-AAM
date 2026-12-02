@@ -1791,9 +1791,10 @@ def _normalize_principal_target_allocations(allocations, seller_adjustments=None
         result["TARGET_SALESPERSON"]=pd.to_numeric(result["TARGET_SALESPERSON"],errors="coerce").fillna(0).round().astype("int64")
     pid_cols=[column for column in ["BUSINESS_GROUP","PRINCIPLE ID"] if column in result.columns]
     seller_values=result["SALESPERSON_POSITION"].astype(str)
-    sellers=list(dict.fromkeys(seller_values.tolist()))
+    all_sellers=list(dict.fromkeys(seller_values.tolist()))
+    sellers=[seller for seller in all_sellers if str(seller).strip().casefold()!="kacab"]
     base_seller=base.groupby(seller_values).sum().reindex(sellers,fill_value=0).astype("int64")
-    requested={seller:int(math.floor(abs(float(value))+0.5))*(1 if float(value)>=0 else -1) for seller,value in (seller_adjustments or {}).items()}
+    requested={seller:int(math.floor(abs(float(value))+0.5))*(1 if float(value)>=0 else -1) for seller,value in (seller_adjustments or {}).items() if str(seller).strip().casefold()!="kacab"}
     groups=list(result.groupby(pid_cols,dropna=False,sort=False).groups.items())
     principal_totals={}
     for pid,indices in groups:
@@ -1805,7 +1806,8 @@ def _normalize_principal_target_allocations(allocations, seller_adjustments=None
     for pid,indices in groups:
         available=seller_values.loc[indices].drop_duplicates().tolist()
         for seller in available:
-            seller_capacity.loc[seller]+=principal_totals[pid]
+            if seller in seller_capacity.index:
+                seller_capacity.loc[seller]+=principal_totals[pid]
     desired=base_seller.copy()
     for seller,target_total in requested.items():
         if seller in desired.index:
@@ -1815,17 +1817,13 @@ def _normalize_principal_target_allocations(allocations, seller_adjustments=None
     requested_sum=int(sum(requested.values()))
     adjustment_auto_balanced=False
     difference=grand_total-int(desired.sum())
-    if difference>0:
-        headroom=(seller_capacity-desired).clip(lower=0)
-        if int(headroom.sum())<difference:
-            raise ValueError("Target HO melebihi kapasitas seluruh Sales Person yang punya histori Principal ID tiga bulan.")
-        additions=_allocate_integer_capped(difference,seller_history,headroom)
-        desired=desired.add(additions,fill_value=0).astype("int64")
-        adjustment_auto_balanced=True
-    elif difference<0:
+    kacab_residual=max(0,difference)
+    if difference<0:
         reductions=_allocate_integer_capped(-difference,desired,desired)
         desired=desired.sub(reductions,fill_value=0).astype("int64")
+        kacab_residual=0
         adjustment_auto_balanced=True
+    if kacab_residual: adjustment_auto_balanced=True
     def fallback_by_history():
         result["TARGET_CABANG"]=0
         for fallback_pid,fallback_indices in groups:
@@ -1845,6 +1843,8 @@ def _normalize_principal_target_allocations(allocations, seller_adjustments=None
             if column in result.columns: result[column]=pd.to_numeric(result[column],errors="coerce").fillna(0).round().astype("int64")
         return result
     remaining=desired.astype("int64").to_dict()
+    allocation_sellers=list(sellers)+["KACAB"]
+    remaining["KACAB"]=int(grand_total)
     # Assign restrictive Principals first; each seller's final total stays exact.
     ordered=sorted(groups,key=lambda entry:len(set(seller_values.loc[entry[1]])))
     principal_seller={}
@@ -1852,34 +1852,50 @@ def _normalize_principal_target_allocations(allocations, seller_adjustments=None
         total=principal_totals[pid]
         seller_weights=history_weights.loc[indices].groupby(seller_values.loc[indices]).sum()
         available=list(seller_weights.index)
-        weights=pd.Series([float(seller_weights.get(seller,0)) for seller in sellers],index=range(len(sellers)))
+        if "KACAB" not in available: available.append("KACAB")
+        weights=pd.Series([float(seller_weights.get(seller,0)) for seller in allocation_sellers],index=range(len(allocation_sellers)))
         if float(weights.sum())<=0:
-            weights=pd.Series([float(history_weights.loc[indices][seller_values.loc[indices].eq(seller)].sum()) for seller in sellers],index=range(len(sellers)))
+            weights=pd.Series([float(history_weights.loc[indices][seller_values.loc[indices].eq(seller)].sum()) for seller in allocation_sellers],index=range(len(allocation_sellers)))
         if float(weights.sum())<=0:
-            weights=pd.Series([float(base.loc[indices][seller_values.loc[indices].eq(seller)].sum()) for seller in sellers],index=range(len(sellers)))
+            weights=pd.Series([float(base.loc[indices][seller_values.loc[indices].eq(seller)].sum()) for seller in allocation_sellers],index=range(len(allocation_sellers)))
         if float(weights.sum())<=0:
-            weights=pd.Series([1.0 if seller in available else 0.0 for seller in sellers],index=range(len(sellers)))
-        capacities=[remaining[seller] if seller in available else 0 for seller in sellers]
+            weights=pd.Series([1.0 if seller in available and seller!="KACAB" else 0.0 for seller in allocation_sellers],index=range(len(allocation_sellers)))
+        capacities=[remaining.get(seller,0) if seller in available else 0 for seller in allocation_sellers]
         try: seller_shares=_allocate_integer_capped(total,weights,capacities)
         except ArithmeticError:
             return fallback_by_history()
-        principal_seller[pid]={seller:int(seller_shares.iloc[index]) for index,seller in enumerate(sellers) if int(seller_shares.iloc[index])>0 or seller in available}
+        principal_seller[pid]={seller:int(seller_shares.iloc[index]) for index,seller in enumerate(allocation_sellers) if int(seller_shares.iloc[index])>0 or seller in available}
         for seller,amount in principal_seller[pid].items(): remaining[seller]-=amount
-    unallocated={seller:amount for seller,amount in remaining.items() if amount}
+    unallocated={seller:amount for seller,amount in remaining.items() if seller!="KACAB" and amount>0}
     if unallocated:
-        return fallback_by_history()
+        adjustment_auto_balanced=True
+        result.attrs["adjustment_limited"]=True
+    kacab_rows=[]
     for pid,indices in groups:
         row_sellers=seller_values.loc[indices]
         for seller,target_total in principal_seller.get(pid,{}).items():
             row_indices=list(indices[row_sellers.eq(seller)])
-            if not row_indices: continue
+            if not row_indices:
+                if seller=="KACAB" and target_total>0:
+                    kacab_row=result.loc[indices[0]].to_dict()
+                    kacab_row.update({
+                        "SALESPERSON_POSITION":"KACAB","CHANNEL_OUTLET_GROUP":"KACAB",
+                        "KONTRIBUSI_SALESPERSON_%":0.0,"KONTRIBUSI_CHANNEL_%":0.0,
+                        "TARGET_SALESPERSON":int(target_total),"AVERAGE_3_BULAN":0.0,
+                        "AVERAGE_3_BULAN_SALESPERSON":0.0,"PORSI_%":0.0,
+                        "TARGET_BREAKDOWN":0,"ADJUST_TARGET":0,"TARGET_CABANG":int(target_total),
+                    })
+                    kacab_rows.append(kacab_row)
+                continue
             if "TARGET_SALESPERSON" in result.columns:
                 result.loc[row_indices,"TARGET_SALESPERSON"]=target_total
             weights=history_weights.loc[row_indices]
             if float(weights.sum())<=0: weights=base.loc[row_indices]
             if float(weights.sum())<=0: weights=pd.Series(1.0,index=row_indices)
             result.loc[row_indices,"TARGET_CABANG"]=_allocate_integer_amount(target_total,weights)
-    result["ADJUST_TARGET_SALESPERSON"]=(pd.to_numeric(result["TARGET_CABANG"],errors="coerce").fillna(0)-base).astype("int64")
+    if kacab_rows:
+        result=pd.concat([result,pd.DataFrame(kacab_rows)],ignore_index=True)
+    result["ADJUST_TARGET_SALESPERSON"]=(pd.to_numeric(result["TARGET_CABANG"],errors="coerce").fillna(0)-pd.to_numeric(result["TARGET_BREAKDOWN"],errors="coerce").fillna(0)).astype("int64")
     if adjustment_auto_balanced: result.attrs["adjustment_auto_balanced"]=True
     for column in ["TARGET_PRINCIPAL","TARGET_BREAKDOWN","ADJUST_TARGET","TARGET_SALESPERSON","TARGET_CABANG"]:
         if column in result.columns: result[column]=pd.to_numeric(result[column],errors="coerce").fillna(0).round().astype("int64")
@@ -2014,11 +2030,31 @@ def _prepare_principal_channel_breakdown(history_frame, year, month, principal_t
         subset=hist[hist["_pid"].str.casefold().eq(pid.casefold())]
         if subset.empty:
             skipped_no_history.append(pid)
+            rows.append({
+                "YEAR_ID":int(year),"MONTH_ID":int(month),
+                "BUSINESS_GROUP":str(selected_business_group or ""),
+                "PRINCIPLE ID":pid,"PRINCIPAL_NAME":str(target.get("PRINCIPAL_NAME",pid)),
+                "SALESPERSON_POSITION":"KACAB","KONTRIBUSI_SALESPERSON_%":0.0,
+                "TARGET_SALESPERSON":total,"CHANNEL_OUTLET_GROUP":"KACAB",
+                "KONTRIBUSI_CHANNEL_%":0.0,"TARGET_PRINCIPAL":total,
+                "AVERAGE_3_BULAN":0.0,"AVERAGE_3_BULAN_SALESPERSON":0.0,
+                "PORSI_%":0.0,"TARGET_BREAKDOWN":total,"ADJUST_TARGET":0,"TARGET_CABANG":total,
+            })
             continue
         seller_weights=subset.groupby("_seller",observed=True)["_weight"].sum().clip(lower=0)
         seller_weights=seller_weights[seller_weights>0]
         if seller_weights.empty:
             skipped_no_weight.append(pid)
+            rows.append({
+                "YEAR_ID":int(year),"MONTH_ID":int(month),
+                "BUSINESS_GROUP":str(selected_business_group or ""),
+                "PRINCIPLE ID":pid,"PRINCIPAL_NAME":str(target.get("PRINCIPAL_NAME",pid)),
+                "SALESPERSON_POSITION":"KACAB","KONTRIBUSI_SALESPERSON_%":0.0,
+                "TARGET_SALESPERSON":total,"CHANNEL_OUTLET_GROUP":"KACAB",
+                "KONTRIBUSI_CHANNEL_%":0.0,"TARGET_PRINCIPAL":total,
+                "AVERAGE_3_BULAN":0.0,"AVERAGE_3_BULAN_SALESPERSON":0.0,
+                "PORSI_%":0.0,"TARGET_BREAKDOWN":total,"ADJUST_TARGET":0,"TARGET_CABANG":total,
+            })
             continue
         denom=float(seller_weights.sum())
         seller_targets=_allocate_integer_amount(total,seller_weights)
@@ -3852,7 +3888,7 @@ if main_section=="Breakdown Target":
                         st.error(f"Adjust Target gagal dibagikan: {_bt_adjust_error}")
                         st.stop()
                     if _bt_final_allocations.attrs.get("adjustment_limited"):
-                        st.warning("Target akhir yang diminta tidak seluruhnya dapat dipenuhi pada kombinasi Sales Person–Principal ID. Sistem otomatis mengalokasikan ulang berdasarkan kontribusi histori tiga bulan, dengan total tiap Principal tetap sama dengan HO.")
+                        st.warning("Sebagian Target Total Sales Person tidak dapat dipenuhi pada kombinasi histori Principal ID yang tersedia. Sisanya otomatis masuk ke KACAB; total target tiap Principal tetap sama dengan HO.")
                     if _bt_final_allocations.attrs.get("adjustment_auto_balanced"):
                         st.info("Sisa target otomatis ditambahkan ke Sales Person yang masih memiliki kapasitas pada Principal ID terkait, mengikuti kontribusi histori tiga bulan. Total Target Cabang tetap sama dengan total target yang diplot.")
                     _bt_expected_pid_targets=_bt_targets.copy()
@@ -3877,13 +3913,14 @@ if main_section=="Breakdown Target":
                     _bt_summary=_build_breakdown_seller_summary(_bt_scope,_bt_base_allocations,int(_bt_year),int(_bt_month),_bt_selected_bg)
                     _bt_final_summary=_build_breakdown_seller_summary(_bt_scope,_bt_final_allocations,int(_bt_year),int(_bt_month),_bt_selected_bg)
                     st.markdown("#### Summary hasil breakdown per Sales Person Title")
-                    st.caption("Masukkan Target Total akhir yang diinginkan untuk setiap Sales Person. Pembagian ke Principal ID dan channel mengikuti rata-rata penjualan tiga bulan pada kombinasi masing-masing. Jumlah seluruh Target Total harus sama dengan total target HO.")
+                    st.caption("Masukkan Target Total akhir untuk Sales Person. Sisa target cabang yang tidak dimasukkan otomatis ditempatkan pada KACAB. Alokasi Sales Person mengikuti kontribusi histori tiga bulan pada Principal ID yang sama.")
                     _bt_summary["Target Total Diinginkan"]=_bt_summary["Sales Person Title"].map(_bt_seller_adjustments).fillna(_bt_summary["Hasil Breakdown"])
                     _bt_final_totals=_bt_final_summary.set_index("Sales Person Title")["Hasil Breakdown"].to_dict()
                     _bt_summary["Total Setelah Adjust"]=_bt_summary["Sales Person Title"].map(_bt_final_totals).fillna(0.0)
+                    _bt_summary.loc[_bt_summary["Sales Person Title"].astype(str).str.strip().str.casefold().eq("kacab"),"Target Total Diinginkan"]=_bt_summary.loc[_bt_summary["Sales Person Title"].astype(str).str.strip().str.casefold().eq("kacab"),"Total Setelah Adjust"]
                     _bt_base_totals=_bt_summary.set_index("Sales Person Title")["Hasil Breakdown"].to_dict()
                     _bt_summary["Adjust Target Efektif"]=_bt_summary.apply(lambda row:row["Total Setelah Adjust"]-_bt_base_totals.get(row["Sales Person Title"],0),axis=1)
-                    _bt_target_total_mismatch=float(_bt_summary["Target Total Diinginkan"].sum())-float(_bt_input_total)
+                    _bt_target_total_mismatch=float(_bt_summary["Total Setelah Adjust"].sum())-float(_bt_input_total)
                     if abs(_bt_target_total_mismatch)>0.5:
                         st.warning(f"Total Target Akhir berbeda {_bt_target_total_mismatch:+,.0f} dari total target HO. Sesuaikan input sebelum hasil dapat digunakan.")
                     _bt_summary["Growth vs Avg 3 Month"]=((_bt_summary["Total Setelah Adjust"]/_bt_summary["Avg 3 Month"]-1)*100).where(_bt_summary["Avg 3 Month"]>0)
@@ -3895,7 +3932,7 @@ if main_section=="Breakdown Target":
                     _bt_summary=_bt_summary[_bt_summary_columns]
                     _bt_summary_config={column:st.column_config.NumberColumn(column,step=1 if column=="Target Total Diinginkan" else None,format="%,.0f") for column in ["Avg 3 Month",*[column for column in _bt_summary.columns if column.startswith("Actual Sales Gross ")],"Hasil Breakdown","Target Total Diinginkan","Adjust Target Efektif","Total Setelah Adjust"]}
                     _bt_summary_config.update({column:st.column_config.NumberColumn(column,format="%.1f%%") for column in _bt_summary.columns if column.startswith("A/T ") or column=="Growth vs Avg 3 Month"})
-                    _bt_summary_edited=st.data_editor(_bt_summary,key="bt_seller_summary_adjust",hide_index=True,width="stretch",height=300,num_rows="fixed",disabled=[column for column in _bt_summary.columns if column!="Target Total Diinginkan"],column_config=_bt_summary_config)
+                    _bt_summary_edited=st.data_editor(_bt_summary[_bt_summary["Sales Person Title"].astype(str).str.strip().str.casefold()!="kacab"],key="bt_seller_summary_adjust",hide_index=True,width="stretch",height=300,num_rows="fixed",disabled=[column for column in _bt_summary.columns if column!="Target Total Diinginkan"],column_config=_bt_summary_config)
                     _bt_seller_adjustments={}
                     for _,_bt_summary_row in _bt_summary_edited.iterrows():
                         _bt_adjust_value=pd.to_numeric(_bt_summary_row["Target Total Diinginkan"],errors="coerce")
@@ -3923,18 +3960,6 @@ if main_section=="Breakdown Target":
             st.info("Hasil breakdown belum sesuai dengan target atau mapping aktif. Perbarui breakdown di tab 1 terlebih dahulu.")
         elif st.session_state.get("_bt_allocations") is None or st.session_state["_bt_allocations"].empty:
             st.info("Selesaikan breakdown tahap 1 terlebih dahulu.")
-        elif (
-            st.session_state["_bt_allocations"].attrs.get("skipped_no_history")
-            or st.session_state["_bt_allocations"].attrs.get("skipped_no_weight")
-        ):
-            _bt_missing_history_ids=sorted(set(
-                st.session_state["_bt_allocations"].attrs.get("skipped_no_history",[])
-                +st.session_state["_bt_allocations"].attrs.get("skipped_no_weight",[])
-            ))
-            st.error(
-                "File mentah belum dapat diproses: tidak ada riwayat 3 bulan untuk Principal ID "
-                f"{', '.join(_bt_missing_history_ids)}. Sistem tidak akan membagikan targetnya ke sales dengan Principal ID berbeda."
-            )
         elif _bt_raw_upload is not None:
             try:
                 _bt_raw_bytes=_bt_raw_upload.getvalue()
