@@ -3723,7 +3723,7 @@ if main_section=="Breakdown Target":
             _bt_targets=st.data_editor(st.session_state.get("_bt_manual_targets",_bt_principals),key="bt_manual_targets_editor",hide_index=True,width="stretch",height=360,num_rows="fixed",disabled=["PRINCIPLE ID","PRINCIPAL_NAME"],column_config={"TARGET_PRINCIPAL":st.column_config.NumberColumn("Target bulan berjalan",min_value=0,step=1,format="%,.0f")})
             st.session_state["_bt_manual_targets"]=_bt_targets
             _bt_input_total=int(pd.to_numeric(_bt_targets["TARGET_PRINCIPAL"],errors="coerce").fillna(0).map(lambda value:math.floor(float(value)+0.5)).sum())
-            st.metric("Total target Principal ID",f"{_bt_input_total:,.0f}")
+            st.metric("Total Target HO (per Principal ID)",f"{_bt_input_total:,.0f}")
             _bt_target_values=pd.to_numeric(_bt_targets["TARGET_PRINCIPAL"],errors="coerce").fillna(0).round().astype("int64")
             _bt_current_target_signature=tuple(sorted((str(pid).strip().casefold(),int(amount)) for pid,amount in zip(_bt_targets["PRINCIPLE ID"],_bt_target_values)))
             st.caption("Target hasil breakdown dibulatkan ke bilangan utuh. Selisih pembulatan dibagikan agar total tetap sama.")
@@ -3820,11 +3820,12 @@ if main_section=="Breakdown Target":
                         st.stop()
                     if _bt_final_allocations.attrs.get("adjustment_limited"):
                         st.warning("Penyesuaian tepat melebihi kombinasi Principal ID/Sales Person yang tersedia. Sistem membagi ulang sebagai bobot kontribusi; total TARGET_CABANG tetap sama dengan HO.")
-                    _bt_target_check=_bt_final_allocations.groupby("PRINCIPLE ID",dropna=False).agg(Breakdown=("TARGET_CABANG","sum"),Target=("TARGET_PRINCIPAL","first"))
-                    _bt_target_check["Selisih"]=_bt_target_check["Breakdown"]-_bt_target_check["Target"]
-                    _bt_target_mismatch=_bt_target_check[_bt_target_check["Selisih"]!=0]
+                    _bt_pid_check_cols=[column for column in ["YEAR_ID","MONTH_ID","BUSINESS_GROUP","PRINCIPLE ID"] if column in _bt_final_allocations.columns]
+                    _bt_target_check=_bt_final_allocations.groupby(_bt_pid_check_cols,dropna=False,as_index=False).agg(TARGET_CABANG=("TARGET_CABANG","sum"),TARGET_HO=("TARGET_PRINCIPAL","first"))
+                    _bt_target_check["SELISIH_HO_VS_CABANG"]=_bt_target_check["TARGET_CABANG"]-_bt_target_check["TARGET_HO"]
+                    _bt_target_mismatch=_bt_target_check[_bt_target_check["SELISIH_HO_VS_CABANG"]!=0]
                     if not _bt_target_mismatch.empty:
-                        st.error("Total breakdown belum sama dengan target input per Principal ID. Periksa target dan adjustment sebelum lanjut.")
+                        st.error("Target Cabang harus sama dengan Target HO untuk setiap Principal ID (per periode dan bisnis). Periksa nilai berikut sebelum lanjut.")
                         st.dataframe(_bt_target_mismatch,width="stretch",height=min(280,42+len(_bt_target_mismatch)*34),hide_index=False)
                         st.stop()
                     _bt_summary=_build_breakdown_seller_summary(_bt_scope,_bt_base_allocations,int(_bt_year),int(_bt_month),_bt_selected_bg)
@@ -3860,7 +3861,7 @@ if main_section=="Breakdown Target":
                     _bt_edited=_normalize_principal_target_allocations(_bt_base_allocations,_bt_seller_adjustments)
                     st.session_state["_bt_allocations"]=_bt_edited
                     _bt_total_cols=st.columns(4)
-                    _bt_total_cols[0].metric("Total hasil breakdown",f"{_bt_summary['Hasil Breakdown'].sum():,.0f}")
+                    _bt_total_cols[0].metric("Total Target Cabang setelah breakdown",f"{_bt_summary['Hasil Breakdown'].sum():,.0f}")
                     _bt_total_cols[1].metric("Total Target Akhir input",f"{_bt_summary['Target Total Diinginkan'].sum():,.0f}")
                     _bt_total_cols[2].metric("Total setelah adjust",f"{_bt_summary['Total Setelah Adjust'].sum():,.0f}")
                     _bt_total_cols[3].metric("Selisih total target HO",f"{_bt_input_total-_bt_summary['Total Setelah Adjust'].sum():,.0f}")
