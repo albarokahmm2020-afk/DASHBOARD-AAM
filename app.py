@@ -3820,13 +3820,20 @@ if main_section=="Breakdown Target":
                         st.stop()
                     if _bt_final_allocations.attrs.get("adjustment_limited"):
                         st.warning("Penyesuaian tepat melebihi kombinasi Principal ID/Sales Person yang tersedia. Sistem membagi ulang sebagai bobot kontribusi; total TARGET_CABANG tetap sama dengan HO.")
-                    _bt_pid_check_cols=[column for column in ["YEAR_ID","MONTH_ID","BUSINESS_GROUP","PRINCIPLE ID"] if column in _bt_final_allocations.columns]
-                    _bt_target_check=_bt_final_allocations.groupby(_bt_pid_check_cols,dropna=False,as_index=False).agg(TARGET_CABANG=("TARGET_CABANG","sum"),TARGET_HO=("TARGET_PRINCIPAL","first"))
+                    _bt_expected_pid_targets=_bt_targets.copy()
+                    _bt_expected_pid_targets["_PID_CHECK"]=_bt_expected_pid_targets["PRINCIPLE ID"].astype("string").str.strip().str.casefold()
+                    _bt_expected_pid_targets["_TARGET_HO_CHECK"]=pd.to_numeric(_bt_expected_pid_targets["TARGET_PRINCIPAL"],errors="coerce").fillna(0).round().astype("int64")
+                    _bt_expected_pid_targets=_bt_expected_pid_targets.groupby("_PID_CHECK",as_index=False,dropna=False).agg(PRINCIPLE_ID=("PRINCIPLE ID","first"),TARGET_HO=("_TARGET_HO_CHECK","sum"))
+                    _bt_actual_pid_targets=_bt_final_allocations.copy()
+                    _bt_actual_pid_targets["_PID_CHECK"]=_bt_actual_pid_targets["PRINCIPLE ID"].astype("string").str.strip().str.casefold()
+                    _bt_actual_pid_targets=pd.to_numeric(_bt_actual_pid_targets["TARGET_CABANG"],errors="coerce").fillna(0).groupby(_bt_actual_pid_targets["_PID_CHECK"]).sum().rename("TARGET_CABANG").reset_index()
+                    _bt_target_check=_bt_expected_pid_targets.merge(_bt_actual_pid_targets,on="_PID_CHECK",how="left")
+                    _bt_target_check["TARGET_CABANG"]=_bt_target_check["TARGET_CABANG"].fillna(0).astype("int64")
                     _bt_target_check["SELISIH_HO_VS_CABANG"]=_bt_target_check["TARGET_CABANG"]-_bt_target_check["TARGET_HO"]
                     _bt_target_mismatch=_bt_target_check[_bt_target_check["SELISIH_HO_VS_CABANG"]!=0]
                     if not _bt_target_mismatch.empty:
-                        st.error("Target Cabang harus sama dengan Target HO untuk setiap Principal ID (per periode dan bisnis). Periksa nilai berikut sebelum lanjut.")
-                        st.dataframe(_bt_target_mismatch,width="stretch",height=min(280,42+len(_bt_target_mismatch)*34),hide_index=False)
+                        st.error("Target Cabang belum sama dengan Target HO pada Principal ID berikut. Sistem hanya dapat membagikan target ke Sales Person yang memiliki histori 3 bulan pada Principal ID yang sama.")
+                        st.dataframe(_bt_target_mismatch[["PRINCIPLE_ID","TARGET_HO","TARGET_CABANG","SELISIH_HO_VS_CABANG"]],width="stretch",height=min(320,42+len(_bt_target_mismatch)*34),hide_index=True)
                         st.stop()
                     _bt_final_branch_total=int(pd.to_numeric(_bt_final_allocations["TARGET_CABANG"],errors="coerce").fillna(0).sum())
                     if _bt_final_branch_total!=int(_bt_input_total):
