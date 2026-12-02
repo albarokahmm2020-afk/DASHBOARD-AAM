@@ -1785,6 +1785,7 @@ def _normalize_principal_target_allocations(allocations, seller_adjustments=None
     row_adjust=pd.to_numeric(result["ADJUST_TARGET"],errors="coerce").fillna(0).round().astype("int64")
     result["TARGET_BREAKDOWN"]=base; result["ADJUST_TARGET"]=row_adjust
     provisional=(base+row_adjust).clip(lower=0)
+    history_weights=pd.to_numeric(result.get("AVERAGE_3_BULAN",base),errors="coerce").fillna(0).clip(lower=0).astype("float64")
     result["TARGET_CABANG"]=0
     if "TARGET_SALESPERSON" in result.columns:
         result["TARGET_SALESPERSON"]=pd.to_numeric(result["TARGET_SALESPERSON"],errors="coerce").fillna(0).round().astype("int64")
@@ -1800,13 +1801,14 @@ def _normalize_principal_target_allocations(allocations, seller_adjustments=None
         principal_totals[pid]=int(math.floor(abs(float(vals.iloc[0]))+0.5)) if not vals.empty else 0
     grand_total=sum(principal_totals.values())
     def weighted_fallback():
-        fallback_weights=(base+row_adjust).clip(lower=0).astype("float64")
+        fallback_weights=history_weights.copy()
         for seller,adjustment in requested.items():
             mask=seller_values.eq(seller)
             if mask.any() and adjustment:
-                fallback_weights.loc[mask]=(fallback_weights.loc[mask]+_allocate_integer_amount(adjustment,base.loc[mask])).clip(lower=0)
+                fallback_weights.loc[mask]=(fallback_weights.loc[mask]+_allocate_integer_amount(adjustment.abs(),history_weights.loc[mask])).clip(lower=0)
         for pid,indices in groups:
             weights=fallback_weights.loc[indices]
+            if float(weights.sum())<=0: weights=history_weights.loc[indices]
             if float(weights.sum())<=0: weights=base.loc[indices]
             if float(weights.sum())<=0: weights=pd.Series(1.0,index=indices)
             result.loc[indices,"TARGET_CABANG"]=_allocate_integer_amount(principal_totals[pid],weights)
@@ -1843,9 +1845,11 @@ def _normalize_principal_target_allocations(allocations, seller_adjustments=None
     principal_seller={}
     for pid,indices in ordered:
         total=principal_totals[pid]
-        seller_weights=provisional.loc[indices].groupby(seller_values.loc[indices]).sum()
+        seller_weights=history_weights.loc[indices].groupby(seller_values.loc[indices]).sum()
         available=list(seller_weights.index)
         weights=pd.Series([float(seller_weights.get(seller,0)) for seller in sellers],index=range(len(sellers)))
+        if float(weights.sum())<=0:
+            weights=pd.Series([float(history_weights.loc[indices][seller_values.loc[indices].eq(seller)].sum()) for seller in sellers],index=range(len(sellers)))
         if float(weights.sum())<=0:
             weights=pd.Series([float(base.loc[indices][seller_values.loc[indices].eq(seller)].sum()) for seller in sellers],index=range(len(sellers)))
         if float(weights.sum())<=0:
@@ -1865,7 +1869,7 @@ def _normalize_principal_target_allocations(allocations, seller_adjustments=None
             if not row_indices: continue
             if "TARGET_SALESPERSON" in result.columns:
                 result.loc[row_indices,"TARGET_SALESPERSON"]=target_total
-            weights=provisional.loc[row_indices]
+            weights=history_weights.loc[row_indices]
             if float(weights.sum())<=0: weights=base.loc[row_indices]
             if float(weights.sum())<=0: weights=pd.Series(1.0,index=row_indices)
             result.loc[row_indices,"TARGET_CABANG"]=_allocate_integer_amount(target_total,weights)
