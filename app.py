@@ -1921,11 +1921,10 @@ def _build_breakdown_seller_summary(history_frame, allocations, year, month, sel
     return pd.DataFrame(rows)
 
 def _prepare_principal_channel_breakdown(history_frame, year, month, principal_targets, average_basis="Sales Value Gross", selected_business_group=None, channel_mapping=None):
-    """Allocate target by seller contribution and mapped, history-weighted channels."""
+    """Allocate each Principal target only to sellers with three-month history for that Principal."""
     title_col=col(history_frame,"salesperson"); principal_col=col(history_frame,"principal")
     channel_col=col(history_frame,"channel_group"); date_col=col(history_frame,"date")
-    sales_col=col(history_frame,"sales")
-    business_col=col(history_frame,"business_group")
+    sales_col=col(history_frame,"sales"); business_col=col(history_frame,"business_group")
     channel_mapping=channel_mapping or {}
     business_key=key(selected_business_group or "").casefold()
     mapped_sellers={position for business,position in channel_mapping if business==business_key}
@@ -1940,7 +1939,8 @@ def _prepare_principal_channel_breakdown(history_frame, year, month, principal_t
     hm=_month_number_series(history_frame[mcol]) if mcol else pd.Series(pd.NA,index=history_frame.index)
     if hy.isna().all() or hm.isna().all():
         dates=pd.to_datetime(history_frame[date_col],errors="coerce"); hy=dates.dt.year; hm=dates.dt.month
-    periods=hy*12+(hm-1); hist=history_frame.loc[periods.isin(prior)].copy()
+    periods=hy*12+(hm-1)
+    hist=history_frame.loc[periods.isin(prior)].copy()
     if selected_business_group and business_col:
         hist=hist[hist[business_col].astype("string").str.strip().str.casefold().eq(str(selected_business_group).strip().casefold())]
     hist["_pid"]=hist[principal_col].astype("string").str.strip()
@@ -1948,18 +1948,14 @@ def _prepare_principal_channel_breakdown(history_frame, year, month, principal_t
     hist["_channel"]=hist[channel_col].astype("string").str.strip()
     hist=hist[hist["_pid"].notna()&hist["_seller"].notna()&hist["_channel"].notna()].copy()
     hist["_weight"]=pd.to_numeric(hist[sales_col],errors="coerce").fillna(0).clip(lower=0)
-    # Only titles with actual positive sales in the three-month window are eligible.
     hist=hist[hist["_weight"]>0].copy()
     if hist.empty:
-        raise ValueError("Tidak ada riwayat tiga bulan pada Business Group ini untuk membagi target ke Sales Person dan Channel.")
-    history_average_totals=hist.groupby("_seller",observed=True)["_weight"].sum()
+        raise ValueError("Tidak ada riwayat penjualan positif dalam tiga bulan sebelumnya untuk Business Group ini.")
+
     history_sellers=hist["_seller"].dropna().drop_duplicates()
     history_seller_keys={key(seller).casefold() for seller in history_sellers}
     history_seller_labels={key(seller).casefold():str(seller) for seller in history_sellers}
-    unmapped_sellers=sorted(
-        str(seller) for seller in history_sellers
-        if key(seller).casefold() not in mapped_sellers
-    )
+    unmapped_sellers=sorted(str(seller) for seller in history_sellers if key(seller).casefold() not in mapped_sellers)
     mapped_sellers_without_history=sorted(mapped_sellers-history_seller_keys)
     database_channels_by_seller={}
     for seller,channel in hist[["_seller","_channel"]].drop_duplicates().itertuples(index=False,name=None):
@@ -1985,75 +1981,51 @@ def _prepare_principal_channel_breakdown(history_frame, year, month, principal_t
             seller for seller,channels in matched_channels_by_seller.items() if channels
         }
     )
-    # Keep every seller with recent sales. Prefer configured channels; if the
-    # assignment is missing or does not match database labels, use their own
-    # observed channels from the same three-month history.
-    for seller_key,channels_by_key in database_channels_by_seller.items():
-        if not matched_channels_by_seller.get(seller_key):
-            matched_channels_by_seller[seller_key]=tuple(channels_by_key.values())
-    matching_sellers={seller for seller,channels in matched_channels_by_seller.items() if channels}
-    if not matching_sellers:
-        raise ValueError("Tidak ada Sales Person Title dengan penjualan positif pada tiga bulan terakhir.")
-    hist["_seller_key"]=hist["_seller"].map(lambda value:key(value).casefold())
-    hist["_channel_key"]=hist["_channel"].map(lambda value:key(value).casefold())
-    matched_channel_keys_by_seller={
-        seller:{key(channel).casefold() for channel in channels}
-        for seller,channels in matched_channels_by_seller.items()
-        if channels
+
+    target_pid_keys={
+        str(value).strip().casefold()
+        for value in principal_targets.get("PRINCIPLE ID",pd.Series(dtype="string")).dropna()
+        if str(value).strip()
     }
-    matched_history_mask=pd.Series(False,index=hist.index)
-    for seller,channels in matched_channel_keys_by_seller.items():
-        matched_history_mask|=hist["_seller_key"].eq(seller)&hist["_channel_key"].isin(channels)
-    hist=hist.loc[matched_history_mask].copy()
-    eligible_seller_names=hist.drop_duplicates("_seller")["_seller"].tolist()
-    seller_history_totals=hist.groupby("_seller",observed=True)["_weight"].sum()
-    seller_average_by_key={
-        key(seller).casefold():float(total)/3.0
-        for seller,total in history_average_totals.items()
-    }
-    seller_average_by_name={
-        str(seller):seller_average_by_key.get(key(seller).casefold(),0.0)
-        for seller in eligible_seller_names
-    }
-    rows=[]; skipped_no_history=[]; skipped_no_weight=[]; fallback_ids=[]
+    scoped_history=hist[hist["_pid"].str.casefold().isin(target_pid_keys)]
+    history_average_totals=scoped_history.groupby("_seller",observed=True)["_weight"].sum()
+    seller_average_by_name={str(seller):float(total)/3.0 for seller,total in history_average_totals.items()}
+
+    rows=[]; skipped_no_history=[]; skipped_no_weight=[]
+    target_specs=[]
     for _,target in principal_targets.iterrows():
-        pid=str(target["PRINCIPLE ID"]).strip(); total_value=pd.to_numeric(target["TARGET_PRINCIPAL"],errors="coerce"); total=int(math.floor(abs(float(total_value))+0.5)) if pd.notna(total_value) else 0
-        if not pid or total<0: continue
+        pid=str(target["PRINCIPLE ID"]).strip()
+        total_value=pd.to_numeric(target["TARGET_PRINCIPAL"],errors="coerce")
+        total=int(math.floor(abs(float(total_value))+0.5)) if pd.notna(total_value) else 0
+        if not pid or total<0:
+            continue
+        target_specs.append((pid,total,target))
         subset=hist[hist["_pid"].str.casefold().eq(pid.casefold())]
-        if subset.empty or float(subset["_weight"].sum())<=0:
-            fallback_ids.append(pid)
-            subset=hist
+        if subset.empty:
+            skipped_no_history.append(pid)
+            continue
         seller_weights=subset.groupby("_seller",observed=True)["_weight"].sum().clip(lower=0)
-        # Every eligible title receives a row for each target principal. When a
-        # title has no sales for that principal, use its total three-month sales
-        # as the fallback weight instead of silently omitting the title.
-        seller_weights=seller_weights.reindex(eligible_seller_names,fill_value=0.0)
-        global_weights=seller_history_totals.reindex(eligible_seller_names,fill_value=0.0)
-        seller_weights=seller_weights.where(seller_weights>0,global_weights)
-        seller_weights=seller_weights.loc[
-            [seller for seller in seller_weights.index if key(seller).casefold() in matching_sellers]
-        ]
+        seller_weights=seller_weights[seller_weights>0]
         if seller_weights.empty:
-            raise ValueError("Tidak ada Sales Person Title yang memiliki penjualan positif pada tiga bulan terakhir.")
+            skipped_no_weight.append(pid)
+            continue
         denom=float(seller_weights.sum())
-        if denom<=0:
-            seller_weights=pd.Series(1.0,index=seller_weights.index,dtype="float64")
-            denom=float(seller_weights.sum())
         seller_targets=_allocate_integer_amount(total,seller_weights)
         for seller,seller_weight in seller_weights.items():
-            allowed_channels=matched_channels_by_seller.get(key(seller).casefold(),())
-            if not allowed_channels:
-                continue
             seller_history=subset[subset["_seller"].eq(seller)]
             history_channel_weights=seller_history.groupby("_channel",observed=True)["_weight"].sum().clip(lower=0)
-            history_weights_by_channel={}
-            for history_channel,weight in history_channel_weights.items():
-                normalized_channel=key(history_channel).casefold()
-                history_weights_by_channel[normalized_channel]=history_weights_by_channel.get(normalized_channel,0.0)+float(weight)
-            channel_weights=pd.Series(
-                [history_weights_by_channel.get(key(channel).casefold(),0.0) for channel in allowed_channels],
-                index=list(allowed_channels),dtype="float64",
-            )
+            mapped_keys={
+                key(value).casefold()
+                for value in matched_channels_by_seller.get(key(seller).casefold(),())
+            }
+            matched_for_pid=[
+                channel for channel in history_channel_weights.index
+                if key(channel).casefold() in mapped_keys
+            ]
+            # Mapping can select channels when it matches this Principal's history;
+            # otherwise the seller's own history channels keep the target in-scope.
+            allowed_channels=matched_for_pid or list(history_channel_weights.index)
+            channel_weights=history_channel_weights.reindex(allowed_channels).fillna(0.0).astype("float64")
             seller_total=float(channel_weights.sum())
             if seller_total<=0:
                 channel_weights=pd.Series(1.0,index=list(allowed_channels),dtype="float64")
@@ -2064,42 +2036,60 @@ def _prepare_principal_channel_breakdown(history_frame, year, month, principal_t
             for channel,channel_weight in channel_weights.items():
                 channel_share=float(channel_weight)/seller_total
                 base=int(channel_targets.loc[channel])
-                rows.append({"YEAR_ID":int(year),"MONTH_ID":int(month),"BUSINESS_GROUP":str(selected_business_group or (hist[business_col].dropna().iloc[0] if business_col and hist[business_col].notna().any() else "")),"PRINCIPLE ID":pid,"PRINCIPAL_NAME":str(target.get("PRINCIPAL_NAME",pid)),"SALESPERSON_POSITION":seller,"KONTRIBUSI_SALESPERSON_%":seller_share*100,"TARGET_SALESPERSON":seller_target,"CHANNEL_OUTLET_GROUP":channel,"KONTRIBUSI_CHANNEL_%":channel_share*100,"TARGET_PRINCIPAL":total,"AVERAGE_3_BULAN":float(channel_weight)/3,"AVERAGE_3_BULAN_SALESPERSON":seller_average_by_name.get(str(seller),0.0),"PORSI_%":float(channel_weight)/denom*100,"TARGET_BREAKDOWN":base,"ADJUST_TARGET":0,"TARGET_CABANG":base})
-    # Ensure each eligible seller gets at least one unit when the total target
-    # can cover all eligible sellers, without changing any Principal total.
-    if rows:
-        for seller in eligible_seller_names:
-            seller_rows=[row for row in rows if row["SALESPERSON_POSITION"]==seller]
-            if sum(int(row["TARGET_BREAKDOWN"]) for row in seller_rows)>0:
-                continue
-            recipient=None; donor=None
-            for target_row in seller_rows:
-                current_seller_totals={}
-                for row in rows:
-                    position=row["SALESPERSON_POSITION"]
-                    current_seller_totals[position]=current_seller_totals.get(position,0)+int(row["TARGET_BREAKDOWN"])
+                rows.append({
+                    "YEAR_ID":int(year),"MONTH_ID":int(month),
+                    "BUSINESS_GROUP":str(selected_business_group or (hist[business_col].dropna().iloc[0] if business_col and hist[business_col].notna().any() else "")),
+                    "PRINCIPLE ID":pid,"PRINCIPAL_NAME":str(target.get("PRINCIPAL_NAME",pid)),
+                    "SALESPERSON_POSITION":seller,"KONTRIBUSI_SALESPERSON_%":seller_share*100,
+                    "TARGET_SALESPERSON":seller_target,"CHANNEL_OUTLET_GROUP":channel,
+                    "KONTRIBUSI_CHANNEL_%":channel_share*100,"TARGET_PRINCIPAL":total,
+                    "AVERAGE_3_BULAN":float(channel_weight)/3,
+                    "AVERAGE_3_BULAN_SALESPERSON":seller_average_by_name.get(str(seller),0.0),
+                    "PORSI_%":float(channel_weight)/denom*100,
+                    "TARGET_BREAKDOWN":base,"ADJUST_TARGET":0,"TARGET_CABANG":base,
+                })
+
+    # Correct rounding only among sellers who have history for that same Principal.
+    for pid,total,target in target_specs:
+        pid_rows=[row for row in rows if row["PRINCIPLE ID"].casefold()==pid.casefold()]
+        pid_sellers=list(dict.fromkeys(row["SALESPERSON_POSITION"] for row in pid_rows))
+        if total>=len(pid_sellers):
+            for seller in pid_sellers:
+                seller_rows=[row for row in pid_rows if row["SALESPERSON_POSITION"]==seller]
+                if sum(int(row["TARGET_BREAKDOWN"]) for row in seller_rows)>0:
+                    continue
+                donor_totals={}
+                for row in pid_rows:
+                    donor_totals[row["SALESPERSON_POSITION"]]=donor_totals.get(row["SALESPERSON_POSITION"],0)+int(row["TARGET_BREAKDOWN"])
                 candidates=[
-                    row for row in rows
-                    if row["PRINCIPLE ID"]==target_row["PRINCIPLE ID"]
-                    and row["SALESPERSON_POSITION"]!=seller
+                    row for row in pid_rows
+                    if row["SALESPERSON_POSITION"]!=seller
                     and int(row["TARGET_BREAKDOWN"])>0
-                    and current_seller_totals.get(row["SALESPERSON_POSITION"],0)>1
+                    and donor_totals.get(row["SALESPERSON_POSITION"],0)>1
                 ]
-                if candidates:
-                    recipient=target_row
+                if candidates and seller_rows:
                     donor=max(candidates,key=lambda row:int(row["TARGET_BREAKDOWN"]))
-                    break
-            if recipient is not None and donor is not None:
-                donor["TARGET_BREAKDOWN"]-=1; donor["TARGET_CABANG"]-=1
-                recipient["TARGET_BREAKDOWN"]+=1; recipient["TARGET_CABANG"]+=1
-    sellers_without_positive_target=[
-        seller for seller in eligible_seller_names
-        if not any(row["SALESPERSON_POSITION"]==seller and int(row["TARGET_BREAKDOWN"])>0 for row in rows)
-    ]
-    result=pd.DataFrame(rows,columns=["YEAR_ID","MONTH_ID","BUSINESS_GROUP","PRINCIPLE ID","PRINCIPAL_NAME","SALESPERSON_POSITION","KONTRIBUSI_SALESPERSON_%","TARGET_SALESPERSON","CHANNEL_OUTLET_GROUP","KONTRIBUSI_CHANNEL_%","TARGET_PRINCIPAL","AVERAGE_3_BULAN","AVERAGE_3_BULAN_SALESPERSON","PORSI_%","TARGET_BREAKDOWN","ADJUST_TARGET","TARGET_CABANG"])
+                    recipient=max(seller_rows,key=lambda row:float(row["AVERAGE_3_BULAN"]))
+                    donor["TARGET_BREAKDOWN"]-=1; donor["TARGET_CABANG"]-=1
+                    recipient["TARGET_BREAKDOWN"]+=1; recipient["TARGET_CABANG"]+=1
+
+    sellers_without_positive_target=[]
+    for pid,total,target in target_specs:
+        pid_rows=[row for row in rows if row["PRINCIPLE ID"].casefold()==pid.casefold()]
+        pid_sellers=list(dict.fromkeys(row["SALESPERSON_POSITION"] for row in pid_rows))
+        for seller in pid_sellers:
+            if not any(row["SALESPERSON_POSITION"]==seller and int(row["TARGET_BREAKDOWN"])>0 for row in pid_rows):
+                sellers_without_positive_target.append(f"{seller} · {pid}")
+
+    result=pd.DataFrame(rows,columns=[
+        "YEAR_ID","MONTH_ID","BUSINESS_GROUP","PRINCIPLE ID","PRINCIPAL_NAME","SALESPERSON_POSITION",
+        "KONTRIBUSI_SALESPERSON_%","TARGET_SALESPERSON","CHANNEL_OUTLET_GROUP","KONTRIBUSI_CHANNEL_%",
+        "TARGET_PRINCIPAL","AVERAGE_3_BULAN","AVERAGE_3_BULAN_SALESPERSON","PORSI_%",
+        "TARGET_BREAKDOWN","ADJUST_TARGET","TARGET_CABANG",
+    ])
     result.attrs["skipped_no_history"]=skipped_no_history
     result.attrs["skipped_no_weight"]=skipped_no_weight
-    result.attrs["fallback_ids"]=fallback_ids
+    result.attrs["fallback_ids"]=[]
     result.attrs["unmapped_sellers"]=unmapped_sellers
     result.attrs["seller_average_3_month"]=seller_average_by_name
     result.attrs["sellers_without_positive_target"]=sellers_without_positive_target
@@ -3809,7 +3799,11 @@ if main_section=="Breakdown Target":
                         )
                     if _bt_skipped_history or _bt_skipped_weight:
                         _bt_skipped_ids=sorted(set(_bt_skipped_history+_bt_skipped_weight))
-                        st.warning(f"{len(_bt_skipped_ids):,} Principal ID dilewati karena tidak memiliki riwayat atau bobot 3 bulan: {', '.join(_bt_skipped_ids[:20])}{'…' if len(_bt_skipped_ids)>20 else ''}. Principal lain tetap diproses.")
+                        st.warning(
+                            f"{len(_bt_skipped_ids):,} Principal ID tidak dibreakdown karena tidak memiliki penjualan positif "
+                            f"dalam tiga bulan sebelumnya: {', '.join(_bt_skipped_ids[:20])}"
+                            f"{'…' if len(_bt_skipped_ids)>20 else ''}. Targetnya tidak dialihkan ke Sales Person Title lain."
+                        )
                     _bt_no_positive_target=st.session_state["_bt_allocations"].attrs.get("sellers_without_positive_target",[])
                     if _bt_no_positive_target:
                         st.warning(
@@ -3900,6 +3894,18 @@ if main_section=="Breakdown Target":
             st.info("Hasil breakdown belum sesuai dengan target atau mapping aktif. Perbarui breakdown di tab 1 terlebih dahulu.")
         elif st.session_state.get("_bt_allocations") is None or st.session_state["_bt_allocations"].empty:
             st.info("Selesaikan breakdown tahap 1 terlebih dahulu.")
+        elif (
+            st.session_state["_bt_allocations"].attrs.get("skipped_no_history")
+            or st.session_state["_bt_allocations"].attrs.get("skipped_no_weight")
+        ):
+            _bt_missing_history_ids=sorted(set(
+                st.session_state["_bt_allocations"].attrs.get("skipped_no_history",[])
+                +st.session_state["_bt_allocations"].attrs.get("skipped_no_weight",[])
+            ))
+            st.error(
+                "File mentah belum dapat diproses: tidak ada riwayat 3 bulan untuk Principal ID "
+                f"{', '.join(_bt_missing_history_ids)}. Sistem tidak akan membagikan targetnya ke sales dengan Principal ID berbeda."
+            )
         elif _bt_raw_upload is not None:
             try:
                 _bt_raw_bytes=_bt_raw_upload.getvalue()
