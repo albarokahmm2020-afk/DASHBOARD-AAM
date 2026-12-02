@@ -3929,7 +3929,7 @@ if main_section=="Breakdown Target":
                 _bt_salesperson_summary=_bt_salesperson_summary.sort_values("Sales Person Title",kind="stable").reset_index(drop=True)
                 st.markdown("#### Summary hasil submit per Sales Person Title")
                 st.caption("Rata-rata 3 bulan dihitung dari total penjualan positif tiga bulan sebelum periode target, dibagi 3. Target adalah total TARGET_CABANG hasil breakdown setelah penyesuaian.")
-                st.dataframe(_bt_salesperson_summary,width="stretch",hide_index=True,
+                st.dataframe(_bt_salesperson_summary,width="stretch",height=420,hide_index=True,
                     column_config={
                         "Sales Person Title":st.column_config.TextColumn("Sales Person Title",pinned=True,width="medium"),
                         "AVG_3_BULAN":st.column_config.NumberColumn("Avg Penjualan 3 Bulan",format="%,.0f",pinned=True,width="medium"),
