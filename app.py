@@ -1800,18 +1800,50 @@ def _normalize_principal_target_allocations(allocations, seller_adjustments=None
         vals=pd.to_numeric(result.loc[indices,"TARGET_PRINCIPAL"],errors="coerce").fillna(0)
         principal_totals[pid]=int(math.floor(abs(float(vals.iloc[0]))+0.5)) if not vals.empty else 0
     grand_total=sum(principal_totals.values())
+    seller_capacity=pd.Series(0,index=sellers,dtype="int64")
+    seller_history=history_weights.groupby(seller_values).sum().reindex(sellers,fill_value=0).astype("float64")
+    for pid,indices in groups:
+        available=seller_values.loc[indices].drop_duplicates().tolist()
+        for seller in available:
+            seller_capacity.loc[seller]+=principal_totals[pid]
     desired=base_seller.copy()
     for seller,target_total in requested.items():
         if seller in desired.index:
-            if target_total<0:
-                raise ValueError(f"Target akhir untuk {seller} tidak boleh negatif.")
-            desired.loc[seller]=target_total
+            desired.loc[seller]=max(0,int(target_total))
+    desired=desired.clip(lower=0)
+    desired=desired.where(desired<=seller_capacity,seller_capacity).astype("int64")
+    requested_sum=int(sum(requested.values()))
+    adjustment_auto_balanced=False
     difference=grand_total-int(desired.sum())
-    if difference:
-        raise ValueError(
-            f"Jumlah Target Akhir Sales Person berbeda {difference:+,} dari total target HO/Principal. "
-            "Sesuaikan target tiap Sales Person sampai totalnya sama."
-        )
+    if difference>0:
+        headroom=(seller_capacity-desired).clip(lower=0)
+        if int(headroom.sum())<difference:
+            raise ValueError("Target HO melebihi kapasitas seluruh Sales Person yang punya histori Principal ID tiga bulan.")
+        additions=_allocate_integer_capped(difference,seller_history,headroom)
+        desired=desired.add(additions,fill_value=0).astype("int64")
+        adjustment_auto_balanced=True
+    elif difference<0:
+        reductions=_allocate_integer_capped(-difference,desired,desired)
+        desired=desired.sub(reductions,fill_value=0).astype("int64")
+        adjustment_auto_balanced=True
+    def fallback_by_history():
+        result["TARGET_CABANG"]=0
+        for fallback_pid,fallback_indices in groups:
+            fallback_total=principal_totals[fallback_pid]
+            fallback_weights=history_weights.loc[fallback_indices]
+            if float(fallback_weights.sum())<=0: fallback_weights=base.loc[fallback_indices]
+            if float(fallback_weights.sum())<=0: fallback_weights=pd.Series(1.0,index=fallback_indices)
+            result.loc[fallback_indices,"TARGET_CABANG"]=_allocate_integer_amount(fallback_total,fallback_weights)
+            if "TARGET_SALESPERSON" in result.columns:
+                fallback_sellers=seller_values.loc[fallback_indices]
+                for fallback_seller,fallback_amount in result.loc[fallback_indices].groupby(fallback_sellers)["TARGET_CABANG"].sum().items():
+                    result.loc[fallback_indices[fallback_sellers.eq(fallback_seller)],"TARGET_SALESPERSON"]=int(fallback_amount)
+        result["ADJUST_TARGET_SALESPERSON"]=(pd.to_numeric(result["TARGET_CABANG"],errors="coerce").fillna(0)-base).astype("int64")
+        result.attrs["adjustment_limited"]=True
+        if adjustment_auto_balanced: result.attrs["adjustment_auto_balanced"]=True
+        for column in ["TARGET_PRINCIPAL","TARGET_BREAKDOWN","ADJUST_TARGET","TARGET_SALESPERSON","TARGET_CABANG"]:
+            if column in result.columns: result[column]=pd.to_numeric(result[column],errors="coerce").fillna(0).round().astype("int64")
+        return result
     remaining=desired.astype("int64").to_dict()
     # Assign restrictive Principals first; each seller's final total stays exact.
     ordered=sorted(groups,key=lambda entry:len(set(seller_values.loc[entry[1]])))
@@ -1829,13 +1861,13 @@ def _normalize_principal_target_allocations(allocations, seller_adjustments=None
             weights=pd.Series([1.0 if seller in available else 0.0 for seller in sellers],index=range(len(sellers)))
         capacities=[remaining[seller] if seller in available else 0 for seller in sellers]
         try: seller_shares=_allocate_integer_capped(total,weights,capacities)
-        except ArithmeticError as exc:
-            raise ValueError(f"Target total yang diminta tidak dapat dibagi ke Principal ID {pid} sesuai histori tiga bulan. Periksa kembali target per Sales Person.") from exc
+        except ArithmeticError:
+            return fallback_by_history()
         principal_seller[pid]={seller:int(seller_shares.iloc[index]) for index,seller in enumerate(sellers) if int(seller_shares.iloc[index])>0 or seller in available}
         for seller,amount in principal_seller[pid].items(): remaining[seller]-=amount
     unallocated={seller:amount for seller,amount in remaining.items() if amount}
     if unallocated:
-        raise ValueError("Adjust Target tidak dapat dialokasikan ke Principal ID yang punya riwayat: "+", ".join(f"{seller} {amount:+,}" for seller,amount in list(unallocated.items())[:10]))
+        return fallback_by_history()
     for pid,indices in groups:
         row_sellers=seller_values.loc[indices]
         for seller,target_total in principal_seller.get(pid,{}).items():
@@ -1848,6 +1880,7 @@ def _normalize_principal_target_allocations(allocations, seller_adjustments=None
             if float(weights.sum())<=0: weights=pd.Series(1.0,index=row_indices)
             result.loc[row_indices,"TARGET_CABANG"]=_allocate_integer_amount(target_total,weights)
     result["ADJUST_TARGET_SALESPERSON"]=(pd.to_numeric(result["TARGET_CABANG"],errors="coerce").fillna(0)-base).astype("int64")
+    if adjustment_auto_balanced: result.attrs["adjustment_auto_balanced"]=True
     for column in ["TARGET_PRINCIPAL","TARGET_BREAKDOWN","ADJUST_TARGET","TARGET_SALESPERSON","TARGET_CABANG"]:
         if column in result.columns: result[column]=pd.to_numeric(result[column],errors="coerce").fillna(0).round().astype("int64")
     return result
@@ -3819,7 +3852,9 @@ if main_section=="Breakdown Target":
                         st.error(f"Adjust Target gagal dibagikan: {_bt_adjust_error}")
                         st.stop()
                     if _bt_final_allocations.attrs.get("adjustment_limited"):
-                        st.warning("Penyesuaian tepat melebihi kombinasi Principal ID/Sales Person yang tersedia. Sistem membagi ulang sebagai bobot kontribusi; total TARGET_CABANG tetap sama dengan HO.")
+                        st.warning("Target akhir yang diminta tidak seluruhnya dapat dipenuhi pada kombinasi Sales Person–Principal ID. Sistem otomatis mengalokasikan ulang berdasarkan kontribusi histori tiga bulan, dengan total tiap Principal tetap sama dengan HO.")
+                    if _bt_final_allocations.attrs.get("adjustment_auto_balanced"):
+                        st.info("Sisa target otomatis ditambahkan ke Sales Person yang masih memiliki kapasitas pada Principal ID terkait, mengikuti kontribusi histori tiga bulan. Total Target Cabang tetap sama dengan total target yang diplot.")
                     _bt_expected_pid_targets=_bt_targets.copy()
                     _bt_expected_pid_targets["_PID_CHECK"]=_bt_expected_pid_targets["PRINCIPLE ID"].astype("string").str.strip().str.casefold()
                     _bt_expected_pid_targets["_TARGET_HO_CHECK"]=pd.to_numeric(_bt_expected_pid_targets["TARGET_PRINCIPAL"],errors="coerce").fillna(0).round().astype("int64")
