@@ -3828,6 +3828,10 @@ if main_section=="Breakdown Target":
                         st.error("Target Cabang harus sama dengan Target HO untuk setiap Principal ID (per periode dan bisnis). Periksa nilai berikut sebelum lanjut.")
                         st.dataframe(_bt_target_mismatch,width="stretch",height=min(280,42+len(_bt_target_mismatch)*34),hide_index=False)
                         st.stop()
+                    _bt_final_branch_total=int(pd.to_numeric(_bt_final_allocations["TARGET_CABANG"],errors="coerce").fillna(0).sum())
+                    if _bt_final_branch_total!=int(_bt_input_total):
+                        st.error(f"Total Target Cabang setelah Adjust ({_bt_final_branch_total:,}) harus sama dengan total target yang diplot ({int(_bt_input_total):,}). Hasil tidak dapat diproses.")
+                        st.stop()
                     _bt_summary=_build_breakdown_seller_summary(_bt_scope,_bt_base_allocations,int(_bt_year),int(_bt_month),_bt_selected_bg)
                     _bt_final_summary=_build_breakdown_seller_summary(_bt_scope,_bt_final_allocations,int(_bt_year),int(_bt_month),_bt_selected_bg)
                     st.markdown("#### Summary hasil breakdown per Sales Person Title")
