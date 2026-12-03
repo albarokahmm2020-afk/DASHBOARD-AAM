@@ -4029,7 +4029,7 @@ if main_section=="Breakdown Target":
                     if _bt_final_allocations.attrs.get("adjustment_limited"):
                         st.warning("Target akhir yang dimasukkan melebihi histori tersedia. Kurangi target Sales Person; sisa target akan masuk ke AMBDGKACAB-1-A pada Principal ID yang memiliki histori, dan ke KACAB jika tidak ada histori.")
                     if _bt_final_allocations.attrs.get("adjustment_auto_balanced"):
-                        st.info("Sisa target cabang yang tidak teralokasi kepada Sales Person masuk ke KACAB. Total Target Cabang tetap sama dengan total target yang diplot.")
+                        st.info("Sisa target ditambahkan ke AMBDGKACAB-1-A pada Principal ID yang memiliki histori tiga bulan; jika Principal ID tidak memiliki histori AMBDGKACAB-1-A, sisanya masuk ke KACAB. Total Target Cabang tetap sama dengan total target yang diplot.")
                     _bt_expected_pid_targets=_bt_targets.copy()
                     _bt_expected_pid_targets["_PID_CHECK"]=_bt_expected_pid_targets["PRINCIPLE ID"].astype("string").str.strip().str.casefold()
                     _bt_expected_pid_targets["_TARGET_HO_CHECK"]=pd.to_numeric(_bt_expected_pid_targets["TARGET_PRINCIPAL"],errors="coerce").fillna(0).round().astype("int64")
