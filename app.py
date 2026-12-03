@@ -1778,36 +1778,32 @@ def _allocate_integer_capped(total, weights, capacities):
         remaining-=used
     return pd.Series(result,index=labels,dtype="int64")
 
-def _allocate_exact_seller_targets_by_history(allocations, base, history_weights, seller_values, sellers, desired, groups, principal_totals):
-    """Distribute exact seller totals across their historical Principals; place residual in KACAB."""
+def _allocate_exact_seller_targets_by_history(allocations, base, history_weights, seller_values, sellers, desired, groups, principal_totals, designated_title="AMBDGKACAB-1-A"):
+    """Honor entered seller totals, then assign each Principal residual to the designated seller when it has history."""
     result=allocations.copy(); result["TARGET_CABANG"]=0
     if "TARGET_SALESPERSON" in result.columns: result["TARGET_SALESPERSON"]=0
-    grand_total=sum(principal_totals.values())
-    desired=base_seller.copy()
-    for seller,target_total in requested.items():
-        if seller in desired.index:
-            if target_total<0: raise ValueError(f"Target akhir untuk {seller} tidak boleh negatif.")
-            desired.loc[seller]=int(target_total)
-    return _allocate_exact_seller_targets_by_history(result,base,history_weights,seller_values,sellers,desired.astype("int64"),groups,principal_totals); seller_total=int(desired.sum())
-    if seller_total>grand_total:
-        raise ValueError(f"Jumlah target akhir Sales Person melebihi total Target HO sebesar {seller_total-grand_total:,}. Kurangi target akhir Sales Person.")
-    capacities={seller:sum(principal_totals[pid] for pid,indices in groups if float(history_weights.loc[indices][seller_values.loc[indices].eq(seller)].sum())>0) for seller in sellers}
-    over_capacity=[seller for seller in sellers if int(desired.get(seller,0))>capacities[seller]]
+    grand_total=sum(principal_totals.values()); requested_total=int(desired.sum())
+    designated=next((seller for seller in sellers if str(seller).strip().casefold()==designated_title.casefold()),designated_title)
+    editable_sellers=[seller for seller in sellers if str(seller).strip().casefold()!=designated_title.casefold()]
+    if requested_total>grand_total:
+        raise ValueError(f"Jumlah target akhir Sales Person melebihi total Target HO sebesar {requested_total-grand_total:,}. Kurangi target akhir Sales Person.")
+    capacities={seller:sum(principal_totals[pid] for pid,indices in groups if float(history_weights.loc[indices][seller_values.loc[indices].eq(seller)].sum())>0) for seller in editable_sellers}
+    over_capacity=[seller for seller in editable_sellers if int(desired.get(seller,0))>capacities[seller]]
     if over_capacity:
-        details=", ".join(f"{seller}: diminta {int(desired[seller]):,}, kapasitas {capacities[seller]:,}" for seller in over_capacity[:12])
-        raise ValueError("Target akhir melebihi kapasitas histori Principal ID tiga bulan: "+details)
+        details=", ".join(f"{seller}: diminta {int(desired[seller]):,}, kapasitas histori {capacities[seller]:,}" for seller in over_capacity[:12])
+        raise ValueError("Target akhir melebihi kapasitas Principal ID yang memiliki histori tiga bulan: "+details)
     principal_ids=[pid for pid,_ in groups]
-    source_node=0; seller_start=1; principal_start=seller_start+len(sellers); sink_node=principal_start+len(principal_ids)
+    source_node=0; seller_start=1; principal_start=seller_start+len(editable_sellers); sink_node=principal_start+len(principal_ids)
     graph=[[] for _ in range(sink_node+1)]
     def add_edge(origin,destination,capacity):
         forward=[destination,len(graph[destination]),int(capacity),int(capacity)]
         reverse=[origin,len(graph[origin]),0,0]
         graph[origin].append(forward); graph[destination].append(reverse)
         return forward
-    source_edges={seller:add_edge(source_node,seller_start+i,int(desired.get(seller,0))) for i,seller in enumerate(sellers)}
+    source_edges={seller:add_edge(source_node,seller_start+i,int(desired.get(seller,0))) for i,seller in enumerate(editable_sellers)}
     pid_nodes={pid:principal_start+i for i,pid in enumerate(principal_ids)}
     assignment_edges={}
-    for i,seller in enumerate(sellers):
+    for i,seller in enumerate(editable_sellers):
         eligible=[]
         for pid,indices in groups:
             seller_mask=seller_values.loc[indices].eq(seller)
@@ -1816,7 +1812,7 @@ def _allocate_exact_seller_targets_by_history(allocations, base, history_weights
         for pid,weight in sorted(eligible,key=lambda item:(-item[1],str(item[0]))):
             assignment_edges[(seller,pid)]=add_edge(seller_start+i,pid_nodes[pid],min(int(desired.get(seller,0)),principal_totals[pid]))
     for pid,indices in groups: add_edge(pid_nodes[pid],sink_node,principal_totals[pid])
-    total_flow=0; required_flow=seller_total
+    total_flow=0; required_flow=requested_total
     while total_flow<required_flow:
         level=[-1]*len(graph); level[source_node]=0; queue=[source_node]
         for node in queue:
@@ -1844,9 +1840,31 @@ def _allocate_exact_seller_targets_by_history(allocations, base, history_weights
     for (seller,pid),edge in assignment_edges.items():
         amount=int(edge[3]-edge[2])
         if amount: principal_seller[pid][seller]=amount
-    kacab_rows=[]
+    kacab_rows=[]; residual_to_designated=0
     for pid,indices in groups:
-        assigned=sum(principal_seller[pid].values()); kacab_share=principal_totals[pid]-assigned
+        assigned=sum(principal_seller[pid].values())
+        residual=principal_totals[pid]-assigned
+        if residual>0:
+            row_sellers=seller_values.loc[indices]
+            designated_mask=row_sellers.str.casefold().eq(designated_title.casefold())
+            designated_indices=list(indices[designated_mask])
+            designated_history=history_weights.loc[designated_indices] if designated_indices else pd.Series(dtype="float64")
+            if designated_indices and float(designated_history.sum())>0:
+                weights=designated_history
+                result.loc[designated_indices,"TARGET_CABANG"]=_allocate_integer_amount(residual,weights)
+                if "TARGET_SALESPERSON" in result.columns: result.loc[designated_indices,"TARGET_SALESPERSON"]=residual
+                residual_to_designated+=residual
+            else:
+                kacab_indices=list(indices[row_sellers.str.casefold().eq("kacab")])
+                if kacab_indices:
+                    weights=base.loc[kacab_indices]
+                    if float(weights.sum())<=0: weights=pd.Series(1.0,index=kacab_indices)
+                    result.loc[kacab_indices,"TARGET_CABANG"]=_allocate_integer_amount(residual,weights)
+                    if "TARGET_SALESPERSON" in result.columns: result.loc[kacab_indices,"TARGET_SALESPERSON"]=residual
+                else:
+                    row=result.loc[indices[0]].to_dict()
+                    row.update({"SALESPERSON_POSITION":"KACAB","CHANNEL_OUTLET_GROUP":"KACAB","KONTRIBUSI_SALESPERSON_%":0.0,"KONTRIBUSI_CHANNEL_%":0.0,"TARGET_SALESPERSON":residual,"AVERAGE_3_BULAN":0.0,"AVERAGE_3_BULAN_SALESPERSON":0.0,"PORSI_%":0.0,"TARGET_BREAKDOWN":0,"ADJUST_TARGET":0,"TARGET_CABANG":residual})
+                    kacab_rows.append(row)
         for seller,amount in principal_seller[pid].items():
             row_indices=list(indices[seller_values.loc[indices].eq(seller)])
             if not row_indices: continue
@@ -1854,20 +1872,10 @@ def _allocate_exact_seller_targets_by_history(allocations, base, history_weights
             if float(weights.sum())<=0: weights=base.loc[row_indices]
             result.loc[row_indices,"TARGET_CABANG"]=_allocate_integer_amount(amount,weights)
             if "TARGET_SALESPERSON" in result.columns: result.loc[row_indices,"TARGET_SALESPERSON"]=amount
-        if kacab_share>0:
-            row_indices=list(indices[seller_values.loc[indices].str.casefold().eq("kacab")])
-            if row_indices:
-                weights=base.loc[row_indices]
-                if float(weights.sum())<=0: weights=pd.Series(1.0,index=row_indices)
-                result.loc[row_indices,"TARGET_CABANG"]=_allocate_integer_amount(kacab_share,weights)
-                if "TARGET_SALESPERSON" in result.columns: result.loc[row_indices,"TARGET_SALESPERSON"]=kacab_share
-            else:
-                row=result.loc[indices[0]].to_dict()
-                row.update({"SALESPERSON_POSITION":"KACAB","CHANNEL_OUTLET_GROUP":"KACAB","KONTRIBUSI_SALESPERSON_%":0.0,"KONTRIBUSI_CHANNEL_%":0.0,"TARGET_SALESPERSON":kacab_share,"AVERAGE_3_BULAN":0.0,"AVERAGE_3_BULAN_SALESPERSON":0.0,"PORSI_%":0.0,"TARGET_BREAKDOWN":0,"ADJUST_TARGET":0,"TARGET_CABANG":kacab_share})
-                kacab_rows.append(row)
     if kacab_rows: result=pd.concat([result,pd.DataFrame(kacab_rows)],ignore_index=True)
     result["ADJUST_TARGET_SALESPERSON"]=(pd.to_numeric(result["TARGET_CABANG"],errors="coerce").fillna(0)-pd.to_numeric(result["TARGET_BREAKDOWN"],errors="coerce").fillna(0)).astype("int64")
-    if grand_total>seller_total: result.attrs["adjustment_auto_balanced"]=True
+    if grand_total>requested_total: result.attrs["adjustment_auto_balanced"]=True
+    result.attrs["residual_to_designated"]=int(residual_to_designated)
     for column in ["TARGET_PRINCIPAL","TARGET_BREAKDOWN","ADJUST_TARGET","TARGET_SALESPERSON","TARGET_CABANG"]:
         if column in result.columns: result[column]=pd.to_numeric(result[column],errors="coerce").fillna(0).round().astype("int64")
     return result
@@ -1885,14 +1893,22 @@ def _normalize_principal_target_allocations(allocations, seller_adjustments=None
     pid_cols=[column for column in ["BUSINESS_GROUP","PRINCIPLE ID"] if column in result.columns]
     seller_values=result["SALESPERSON_POSITION"].astype(str)
     all_sellers=list(dict.fromkeys(seller_values.tolist()))
-    sellers=[seller for seller in all_sellers if str(seller).strip().casefold()!="kacab"]
+    sellers=[seller for seller in all_sellers if str(seller).strip().casefold() not in {"kacab","ambdgkacab-1-a"}]
     base_seller=base.groupby(seller_values).sum().reindex(sellers,fill_value=0).astype("int64")
-    requested={seller:int(math.floor(abs(float(value))+0.5))*(1 if float(value)>=0 else -1) for seller,value in (seller_adjustments or {}).items() if str(seller).strip().casefold()!="kacab"}
+    requested={seller:int(math.floor(abs(float(value))+0.5))*(1 if float(value)>=0 else -1) for seller,value in (seller_adjustments or {}).items() if str(seller).strip().casefold() not in {"kacab","ambdgkacab-1-a"}}
     groups=list(result.groupby(pid_cols,dropna=False,sort=False).groups.items())
     principal_totals={}
     for pid,indices in groups:
         vals=pd.to_numeric(result.loc[indices,"TARGET_PRINCIPAL"],errors="coerce").fillna(0)
-        principal_totals[pid]=int(math.floor(abs(float(vals.iloc[0]))+0.5)) if not vals.empty else 0
+        principal_totals[pid]=int(math.floor(abs(float(vals.iloc[0]))+0.5))
+    _designated_title="AMBDGKACAB-1-A"
+    _editable_sellers=[seller for seller in sellers if str(seller).strip().casefold()!=_designated_title.casefold()]
+    _desired=base_seller.reindex(_editable_sellers,fill_value=0).astype("int64")
+    for _seller,_target_total in requested.items():
+        if _seller in _desired.index:
+            if _target_total<0: raise ValueError(f"Target akhir untuk {_seller} tidak boleh negatif.")
+            _desired.loc[_seller]=int(_target_total)
+    return _allocate_exact_seller_targets_by_history(result,base,history_weights,seller_values,sellers,_desired.astype("int64"),groups,principal_totals,_designated_title)
     grand_total=sum(principal_totals.values())
     seller_capacity=pd.Series(0,index=sellers,dtype="int64")
     seller_history=history_weights.groupby(seller_values).sum().reindex(sellers,fill_value=0).astype("float64")
@@ -4000,10 +4016,10 @@ if main_section=="Breakdown Target":
                 else:
                     _bt_edited=st.data_editor(_bt_alloc,key="bt_adjust_allocations",hide_index=True,width="stretch",height=440,disabled=[c for c in _bt_alloc.columns if c!="ADJUST_TARGET"],column_config={"ADJUST_TARGET":st.column_config.NumberColumn("Adjust Target",step=1,format="%,.0f"),"KONTRIBUSI_SALESPERSON_%":st.column_config.NumberColumn("Kontribusi Sales Person (%)",format="%.1f%%"),"TARGET_SALESPERSON":st.column_config.NumberColumn("Target Sales Person",format="%,.0f"),"KONTRIBUSI_CHANNEL_%":st.column_config.NumberColumn("Kontribusi Channel (%)",format="%.1f%%")})
                     _bt_base_allocations=_normalize_principal_target_allocations(_bt_edited,{})
-                    if st.session_state.get("_bt_adjust_mode")!="absolute_target_v1":
+                    if st.session_state.get("_bt_adjust_mode")!="absolute_target_v2_designated_residual":
                         st.session_state.pop("_bt_seller_adjustments",None)
                         st.session_state.pop("bt_seller_summary_adjust",None)
-                        st.session_state["_bt_adjust_mode"]="absolute_target_v1"
+                        st.session_state["_bt_adjust_mode"]="absolute_target_v2_designated_residual"
                     _bt_seller_adjustments=st.session_state.get("_bt_seller_adjustments",{})
                     try:
                         _bt_final_allocations=_normalize_principal_target_allocations(_bt_base_allocations,_bt_seller_adjustments)
@@ -4011,7 +4027,7 @@ if main_section=="Breakdown Target":
                         st.error(f"Target akhir belum dapat dibagikan persis: {_bt_adjust_error}")
                         _bt_final_allocations=_bt_base_allocations.copy()
                     if _bt_final_allocations.attrs.get("adjustment_limited"):
-                        st.warning("Sebagian Target Total Sales Person tidak dapat dipenuhi pada kombinasi histori Principal ID yang tersedia. Sisanya otomatis masuk ke KACAB; total target tiap Principal tetap sama dengan HO.")
+                        st.warning("Target akhir yang dimasukkan melebihi histori tersedia. Kurangi target Sales Person; sisa target akan masuk ke AMBDGKACAB-1-A pada Principal ID yang memiliki histori, dan ke KACAB jika tidak ada histori.")
                     if _bt_final_allocations.attrs.get("adjustment_auto_balanced"):
                         st.info("Sisa target cabang yang tidak teralokasi kepada Sales Person masuk ke KACAB. Total Target Cabang tetap sama dengan total target yang diplot.")
                     _bt_expected_pid_targets=_bt_targets.copy()
@@ -4034,11 +4050,11 @@ if main_section=="Breakdown Target":
                     _bt_summary=_build_breakdown_seller_summary(_bt_scope,_bt_base_allocations,int(_bt_year),int(_bt_month),_bt_selected_bg)
                     _bt_final_summary=_build_breakdown_seller_summary(_bt_scope,_bt_final_allocations,int(_bt_year),int(_bt_month),_bt_selected_bg)
                     st.markdown("#### Summary hasil breakdown per Sales Person Title")
-                    st.caption("Masukkan Target Total akhir untuk Sales Person. Sisa target cabang yang tidak dimasukkan otomatis ditempatkan pada KACAB. Alokasi Sales Person mengikuti kontribusi histori tiga bulan pada Principal ID yang sama.")
+                    st.caption("Masukkan Target Total akhir untuk Sales Person. Sisa target otomatis menambah AMBDGKACAB-1-A pada Principal ID yang memiliki histori tiga bulan; jika tidak ada histori, sisanya tetap ke KACAB. Target Sales Person lain mengikuti histori tiga bulan pada Principal ID yang sama.")
                     _bt_summary["Target Total Diinginkan"]=_bt_summary["Sales Person Title"].map(_bt_seller_adjustments).fillna(_bt_summary["Hasil Breakdown"])
                     _bt_final_totals=_bt_final_summary.set_index("Sales Person Title")["Hasil Breakdown"].to_dict()
                     _bt_summary["Total Setelah Adjust"]=_bt_summary["Sales Person Title"].map(_bt_final_totals).fillna(0.0)
-                    _bt_summary.loc[_bt_summary["Sales Person Title"].astype(str).str.strip().str.casefold().eq("kacab"),"Target Total Diinginkan"]=_bt_summary.loc[_bt_summary["Sales Person Title"].astype(str).str.strip().str.casefold().eq("kacab"),"Total Setelah Adjust"]
+                    _bt_summary.loc[_bt_summary["Sales Person Title"].astype(str).str.strip().str.casefold().isin(["kacab","ambdgkacab-1-a"]),"Target Total Diinginkan"]=_bt_summary.loc[_bt_summary["Sales Person Title"].astype(str).str.strip().str.casefold().isin(["kacab","ambdgkacab-1-a"]),"Total Setelah Adjust"]
                     _bt_base_totals=_bt_summary.set_index("Sales Person Title")["Hasil Breakdown"].to_dict()
                     _bt_summary["Adjust Target Efektif"]=_bt_summary.apply(lambda row:row["Total Setelah Adjust"]-_bt_base_totals.get(row["Sales Person Title"],0),axis=1)
                     _bt_target_total_mismatch=float(_bt_summary["Total Setelah Adjust"].sum())-float(_bt_input_total)
@@ -4053,7 +4069,7 @@ if main_section=="Breakdown Target":
                     _bt_summary=_bt_summary[_bt_summary_columns]
                     _bt_summary_config={column:st.column_config.NumberColumn(column,step=1 if column=="Target Total Diinginkan" else None,format="%,.0f") for column in ["Avg 3 Month",*[column for column in _bt_summary.columns if column.startswith("Actual Sales Gross ")],"Hasil Breakdown","Target Total Diinginkan","Adjust Target Efektif","Total Setelah Adjust"]}
                     _bt_summary_config.update({column:st.column_config.NumberColumn(column,format="%.1f%%") for column in _bt_summary.columns if column.startswith("A/T ") or column=="Growth vs Avg 3 Month"})
-                    _bt_summary_edited=st.data_editor(_bt_summary[_bt_summary["Sales Person Title"].astype(str).str.strip().str.casefold()!="kacab"],key="bt_seller_summary_adjust",hide_index=True,width="stretch",height=300,num_rows="fixed",disabled=[column for column in _bt_summary.columns if column!="Target Total Diinginkan"],column_config=_bt_summary_config)
+                    _bt_summary_edited=st.data_editor(_bt_summary[~_bt_summary["Sales Person Title"].astype(str).str.strip().str.casefold().isin(["kacab","ambdgkacab-1-a"])],key="bt_seller_summary_adjust",hide_index=True,width="stretch",height=300,num_rows="fixed",disabled=[column for column in _bt_summary.columns if column!="Target Total Diinginkan"],column_config=_bt_summary_config)
                     _bt_seller_adjustments={}
                     for _,_bt_summary_row in _bt_summary_edited.iterrows():
                         _bt_adjust_value=pd.to_numeric(_bt_summary_row["Target Total Diinginkan"],errors="coerce")
