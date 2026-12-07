@@ -1779,11 +1779,10 @@ def _allocate_integer_capped(total, weights, capacities):
     return pd.Series(result,index=labels,dtype="int64")
 
 def _allocate_exact_seller_targets_by_history(allocations, base, history_weights, seller_values, sellers, desired, groups, principal_totals, designated_title="AMBDGKACAB-1-A"):
-    """Honor entered seller totals, then assign each Principal residual to the designated seller when it has history."""
+    """Allocate seller targets by transaction history, then route residual target."""
     result=allocations.copy(); result["TARGET_CABANG"]=0
     if "TARGET_SALESPERSON" in result.columns: result["TARGET_SALESPERSON"]=0
     grand_total=sum(principal_totals.values()); requested_total=int(desired.sum())
-    designated=next((seller for seller in sellers if str(seller).strip().casefold()==designated_title.casefold()),designated_title)
     editable_sellers=[seller for seller in sellers if str(seller).strip().casefold()!=designated_title.casefold()]
     if requested_total>grand_total:
         raise ValueError(f"Jumlah target akhir Sales Person melebihi total Target HO sebesar {requested_total-grand_total:,}. Kurangi target akhir Sales Person.")
@@ -1793,65 +1792,91 @@ def _allocate_exact_seller_targets_by_history(allocations, base, history_weights
         details=", ".join(f"{seller}: diminta {int(desired[seller]):,}, kapasitas histori {capacities[seller]:,}" for seller in over_capacity[:12])
         raise ValueError("Target akhir melebihi kapasitas Principal ID yang memiliki histori tiga bulan: "+details)
     principal_ids=[pid for pid,_ in groups]
-    source_node=0; seller_start=1; principal_start=seller_start+len(editable_sellers); sink_node=principal_start+len(principal_ids)
-    graph=[[] for _ in range(sink_node+1)]
-    def add_edge(origin,destination,capacity):
-        forward=[destination,len(graph[destination]),int(capacity),int(capacity)]
-        reverse=[origin,len(graph[origin]),0,0]
-        graph[origin].append(forward); graph[destination].append(reverse)
-        return forward
-    source_edges={seller:add_edge(source_node,seller_start+i,int(desired.get(seller,0))) for i,seller in enumerate(editable_sellers)}
-    pid_nodes={pid:principal_start+i for i,pid in enumerate(principal_ids)}
-    assignment_edges={}
-    for i,seller in enumerate(editable_sellers):
+    # Distribute each seller's final total across Principal IDs in proportion to
+    # its 3-month transaction value. Principal capacity is the HO target less
+    # allocations already reserved for other sellers.
+    eligible_by_seller={}
+    for seller in editable_sellers:
         eligible=[]
         for pid,indices in groups:
             seller_mask=seller_values.loc[indices].eq(seller)
             weight=float(history_weights.loc[indices][seller_mask].sum())
             if weight>0 and principal_totals[pid]>0: eligible.append((pid,weight))
-        for pid,weight in sorted(eligible,key=lambda item:(-item[1],str(item[0]))):
-            assignment_edges[(seller,pid)]=add_edge(seller_start+i,pid_nodes[pid],min(int(desired.get(seller,0)),principal_totals[pid]))
-    for pid,indices in groups: add_edge(pid_nodes[pid],sink_node,principal_totals[pid])
-    total_flow=0; required_flow=requested_total
-    while total_flow<required_flow:
-        level=[-1]*len(graph); level[source_node]=0; queue=[source_node]
-        for node in queue:
-            for edge in graph[node]:
-                if edge[2]>0 and level[edge[0]]<0: level[edge[0]]=level[node]+1; queue.append(edge[0])
-        if level[sink_node]<0: break
-        cursor=[0]*len(graph)
-        def send(node,amount):
-            if node==sink_node: return amount
-            while cursor[node]<len(graph[node]):
-                edge=graph[node][cursor[node]]
-                if edge[2]>0 and level[edge[0]]==level[node]+1:
-                    pushed=send(edge[0],min(amount,edge[2]))
-                    if pushed: edge[2]-=pushed; graph[edge[0]][edge[1]][2]+=pushed; return pushed
-                cursor[node]+=1
-            return 0
-        while total_flow<required_flow:
-            pushed=send(source_node,required_flow-total_flow)
-            if not pushed: break
-            total_flow+=pushed
-    if total_flow<required_flow:
-        deficits=[f"{seller} {int(edge[2]):,}" for seller,edge in source_edges.items() if edge[2]]
-        raise ValueError("Target akhir belum dapat dibagikan persis sesuai histori Principal ID: "+", ".join(deficits[:12])+". Kurangi target pada Sales Person yang tidak memiliki kapasitas histori.")
+        eligible_by_seller[seller]=eligible
+    seller_order=sorted(editable_sellers,key=lambda seller:(len(eligible_by_seller[seller]),-int(desired.get(seller,0)),str(seller)))
     principal_seller={pid:{} for pid in principal_ids}
-    for (seller,pid),edge in assignment_edges.items():
-        amount=int(edge[3]-edge[2])
-        if amount: principal_seller[pid][seller]=amount
+    remaining_capacity={pid:int(principal_totals[pid]) for pid in principal_ids}
+    weighted_ok=True
+    for seller in seller_order:
+        goal=int(desired.get(seller,0)); eligible=eligible_by_seller[seller]
+        if goal<=0: continue
+        if not eligible or sum(remaining_capacity[pid] for pid,_ in eligible)<goal:
+            weighted_ok=False; break
+        weights=pd.Series([weight for _,weight in eligible],dtype="float64")
+        caps=pd.Series([remaining_capacity[pid] for pid,_ in eligible],dtype="int64")
+        try: shares=_allocate_integer_capped(goal,weights,caps)
+        except ArithmeticError:
+            weighted_ok=False; break
+        for index,(pid,_) in enumerate(eligible):
+            amount=int(shares.iloc[index])
+            if amount:
+                principal_seller[pid][seller]=amount
+                remaining_capacity[pid]-=amount
+    if not weighted_ok:
+        # Weighted first-pass can consume capacity needed by a constrained seller.
+        # Re-run a max-flow allocation to guarantee exact seller and HO totals.
+        source_node=0; seller_start=1; principal_start=seller_start+len(editable_sellers); sink_node=principal_start+len(principal_ids)
+        graph=[[] for _ in range(sink_node+1)]
+        def add_edge(origin,destination,capacity):
+            forward=[destination,len(graph[destination]),int(capacity),int(capacity)]
+            reverse=[origin,len(graph[origin]),0,0]
+            graph[origin].append(forward); graph[destination].append(reverse)
+            return forward
+        source_edges={seller:add_edge(source_node,seller_start+i,int(desired.get(seller,0))) for i,seller in enumerate(editable_sellers)}
+        pid_nodes={pid:principal_start+i for i,pid in enumerate(principal_ids)}
+        assignment_edges={}
+        for i,seller in enumerate(editable_sellers):
+            for pid,weight in sorted(eligible_by_seller[seller],key=lambda item:(-item[1],str(item[0]))):
+                assignment_edges[(seller,pid)]=add_edge(seller_start+i,pid_nodes[pid],min(int(desired.get(seller,0)),principal_totals[pid]))
+        for pid,indices in groups: add_edge(pid_nodes[pid],sink_node,principal_totals[pid])
+        total_flow=0
+        while total_flow<requested_total:
+            level=[-1]*len(graph); level[source_node]=0; queue=[source_node]
+            for node in queue:
+                for edge in graph[node]:
+                    if edge[2]>0 and level[edge[0]]<0: level[edge[0]]=level[node]+1; queue.append(edge[0])
+            if level[sink_node]<0: break
+            cursor=[0]*len(graph)
+            def send(node,amount):
+                if node==sink_node: return amount
+                while cursor[node]<len(graph[node]):
+                    edge=graph[node][cursor[node]]
+                    if edge[2]>0 and level[edge[0]]==level[node]+1:
+                        pushed=send(edge[0],min(amount,edge[2]))
+                        if pushed: edge[2]-=pushed; graph[edge[0]][edge[1]][2]+=pushed; return pushed
+                    cursor[node]+=1
+                return 0
+            while total_flow<requested_total:
+                pushed=send(source_node,requested_total-total_flow)
+                if not pushed: break
+                total_flow+=pushed
+        if total_flow<requested_total:
+            deficits=[f"{seller} {int(edge[2]):,}" for seller,edge in source_edges.items() if edge[2]]
+            raise ValueError("Target akhir belum dapat dibagikan persis sesuai histori Principal ID: "+", ".join(deficits[:12])+". Kurangi target pada Sales Person yang tidak memiliki kapasitas histori.")
+        principal_seller={pid:{} for pid in principal_ids}
+        for (seller,pid),edge in assignment_edges.items():
+            amount=int(edge[3]-edge[2])
+            if amount: principal_seller[pid][seller]=amount
     kacab_rows=[]; residual_to_designated=0
     for pid,indices in groups:
         assigned=sum(principal_seller[pid].values())
-        residual=principal_totals[pid]-assigned
+        residual=int(principal_totals[pid])-assigned
         if residual>0:
             row_sellers=seller_values.loc[indices]
-            designated_mask=row_sellers.str.casefold().eq(designated_title.casefold())
-            designated_indices=list(indices[designated_mask])
+            designated_indices=list(indices[row_sellers.str.casefold().eq(designated_title.casefold())])
             designated_history=history_weights.loc[designated_indices] if designated_indices else pd.Series(dtype="float64")
             if designated_indices and float(designated_history.sum())>0:
-                weights=designated_history
-                result.loc[designated_indices,"TARGET_CABANG"]=_allocate_integer_amount(residual,weights)
+                result.loc[designated_indices,"TARGET_CABANG"]=_allocate_integer_amount(residual,designated_history)
                 if "TARGET_SALESPERSON" in result.columns: result.loc[designated_indices,"TARGET_SALESPERSON"]=residual
                 residual_to_designated+=residual
             else:
