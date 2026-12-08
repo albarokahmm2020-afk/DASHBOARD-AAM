@@ -3143,6 +3143,19 @@ if main_section=="Program Push":
                     save_settings(settings)
                     st.rerun()
 
+def _config_filter_values(value):
+    """Normalize legacy single values and multi-select values to filter lists."""
+    if value is None:
+        return []
+    values=value if isinstance(value,(list,tuple,set)) else [value]
+    return [str(item).strip() for item in values
+            if str(item).strip() and str(item).strip().casefold()!="all"]
+
+def _config_multiselect_choices(value, options):
+    """Return valid multi-select choices, using All as the no-filter sentinel."""
+    selected=[item for item in _config_filter_values(value) if item in options]
+    return selected or ["All"]
+
     # ── Load konfigurasi per bulan ────────────────────────────────────────
     _pbm_cfg = settings.setdefault("program_config_by_month", {})
     _this_month_cfg = _pbm_cfg.setdefault(_pbm_key, {})
@@ -3181,9 +3194,9 @@ if main_section=="Program Push":
         _pid_val  = _cfg_save[_prog].get("principal","All") or "All"
         st.session_state[f"filter_principal_{_pkey}"] = [] if _pid_val=="All" else [_pid_val]
         _pc_val   = _cfg_save[_prog].get("product_code","All") or "All"
-        st.session_state[f"filter_product_code_{_pkey}"] = [] if _pc_val=="All" else [_pc_val]
+        st.session_state[f"filter_product_code_{_pkey}"] = _config_filter_values(_pc_val)
         _prod_val = _cfg_save[_prog].get("product","All") or "All"
-        st.session_state[f"filter_product_{_pkey}"] = [] if _prod_val=="All" else [_prod_val]
+        st.session_state[f"filter_product_{_pkey}"] = _config_filter_values(_prod_val)
         _channel_val = _cfg_save[_prog].get("channel_group","All") or "All"
         st.session_state[f"filter_channel_group_{_pkey}"] = [] if _channel_val=="All" else [_channel_val]
         _business_group_val = _cfg_save[_prog].get("business_group","All") or "All"
@@ -4249,6 +4262,18 @@ if main_section=="Program Push" and "_active_push_month" in dir():
             st.session_state[widget_key] = value
             st.session_state[source_key] = value
 
+    def _sync_multiselect_config_widget(widget_key, value):
+        """Refresh multiselect defaults and keep its All-sentinel callback state aligned."""
+        source_key=f"{widget_key}__config_source"
+        previous_key=f"{widget_key}__previous"
+        normalized=list(value)
+        if st.session_state.get(source_key)!=normalized:
+            st.session_state[widget_key]=normalized
+            st.session_state[source_key]=normalized
+            st.session_state[previous_key]=normalized.copy()
+        else:
+            st.session_state.setdefault(previous_key,normalized.copy())
+
     def _normalize_month_widget(widget_key):
         selected_months=list(st.session_state.get(widget_key,[]))
         previous_months=set(st.session_state.get(f"{widget_key}__previous",[]))
@@ -4335,22 +4360,30 @@ div[data-testid='stElementContainer']:has(.program-config-anchor)
                     key=_pid_key)
             with _c3:
                 _pc_opts2 = ["All"]+_pc_all
-                _spc = _prog_cfg2(_p,"product_code", PROGRAM_FILTER_DEFAULTS.get(_p,{}).get("product_code","All") or "All")
-                if _spc not in _pc_opts2: _spc="All"
+                _spc = _config_multiselect_choices(
+                    _prog_cfg2(_p,"product_code",PROGRAM_FILTER_DEFAULTS.get(_p,{}).get("product_code","All")),
+                    _pc_opts2,
+                )
                 _pc_key=f"pbm2_pc_{_active_push_month}_{key(_p).replace(' ','_')}"
-                _sync_config_widget(_pc_key,_spc)
-                _npc = st.selectbox("Product Code",_pc_opts2,
-                    index=_pc_opts2.index(_spc),
-                    key=_pc_key)
+                _sync_multiselect_config_widget(_pc_key,_spc)
+                _npc = st.multiselect(
+                    "Product Code",_pc_opts2,key=_pc_key,
+                    on_change=_normalize_month_widget,args=(_pc_key,),
+                    help="Pilih satu atau beberapa Product Code. Pilih All untuk mencakup semua."
+                )
             with _c4:
                 _prod_opts2 = ["All"]+_prod_all
-                _sprod = _prog_cfg2(_p,"product", PROGRAM_FILTER_DEFAULTS.get(_p,{}).get("product","All") or "All")
-                if _sprod not in _prod_opts2: _sprod="All"
+                _sprod = _config_multiselect_choices(
+                    _prog_cfg2(_p,"product",PROGRAM_FILTER_DEFAULTS.get(_p,{}).get("product","All")),
+                    _prod_opts2,
+                )
                 _prod_key=f"pbm2_prod_{_active_push_month}_{key(_p).replace(' ','_')}"
-                _sync_config_widget(_prod_key,_sprod)
-                _nprod = st.selectbox("Produk",_prod_opts2,
-                    index=_prod_opts2.index(_sprod),
-                    key=_prod_key)
+                _sync_multiselect_config_widget(_prod_key,_sprod)
+                _nprod = st.multiselect(
+                    "Produk",_prod_opts2,key=_prod_key,
+                    on_change=_normalize_month_widget,args=(_prod_key,),
+                    help="Pilih satu atau beberapa Produk. Pilih All untuk mencakup semua."
+                )
             _c6,_c7,_c8,_c11 = st.columns([2,2,2,1], gap="small")
             with _c6:
                 _channel_opts2 = ["All"]+_channel_all
@@ -4411,8 +4444,8 @@ div[data-testid='stElementContainer']:has(.program-config-anchor)
                                    "principal":[] if _np=="All" else [_np],
                                    "channel_group":[] if _nchannel=="All" else [_nchannel],
                                    "business_group":[] if _nbusiness_group=="All" else [_nbusiness_group],
-                                   "product_code":[] if _npc=="All" else [_npc],
-                                   "product":[] if _nprod=="All" else [_nprod],
+                                   "product_code":_config_filter_values(_npc),
+                                   "product":_config_filter_values(_nprod),
                                    "program":_p}
             _monthly_config_target=target_preview_for_config(_p,_weekly_target_params,_nmetric)
             _allocation_options=["Manual / upload per Sales Person Title","Average 2026 (YTD)","Average 3 bulan terakhir"]
@@ -4591,8 +4624,8 @@ div[data-testid='stElementContainer']:has(.program-config-anchor)
                 _configured_month=_cfg_new[_prog]["calculation_month"]
                 st.session_state[f"filter_month_{_pkey2}"]=configured_months(_configured_month)
                 _pv=_cfg_new[_prog]["principal"];    st.session_state[f"filter_principal_{_pkey2}"]=[] if _pv=="All" else [_pv]
-                _cv=_cfg_new[_prog]["product_code"]; st.session_state[f"filter_product_code_{_pkey2}"]=[] if _cv=="All" else [_cv]
-                _rv=_cfg_new[_prog]["product"];      st.session_state[f"filter_product_{_pkey2}"]=[] if _rv=="All" else [_rv]
+                _cv=_cfg_new[_prog]["product_code"]; st.session_state[f"filter_product_code_{_pkey2}"]=_config_filter_values(_cv)
+                _rv=_cfg_new[_prog]["product"];      st.session_state[f"filter_product_{_pkey2}"]=_config_filter_values(_rv)
                 _chv=_cfg_new[_prog]["channel_group"]; st.session_state[f"filter_channel_group_{_pkey2}"]=[] if _chv=="All" else [_chv]
                 _bgv=_cfg_new[_prog]["business_group"]; st.session_state[f"filter_business_group_{_pkey2}"]=[] if _bgv=="All" else [_bgv]
                 _yv=_cfg_new[_prog]["year"]; st.session_state[f"filter_year_{_pkey2}"]=[] if _yv=="All" else [str(_yv)]
@@ -4680,9 +4713,11 @@ def apply_active_program_config(program, selected, config_month=None):
     selected["principal_name"] = []
     calculation_month = cfg.get("calculation_month", active_month) or active_month
     selected["month"] = configured_months(calculation_month)
-    for kind in ("principal", "product_code", "product"):
-        value = cfg.get(kind, PROGRAM_FILTER_DEFAULTS.get(program, {}).get(kind, "All")) or "All"
-        selected[kind] = [] if value == "All" else [value]
+    value=cfg.get("principal",PROGRAM_FILTER_DEFAULTS.get(program,{}).get("principal","All")) or "All"
+    selected["principal"]=[] if value=="All" else [value]
+    for kind in ("product_code","product"):
+        value=cfg.get(kind,PROGRAM_FILTER_DEFAULTS.get(program,{}).get(kind,"All"))
+        selected[kind]=_config_filter_values(value)
     for kind in ("channel_group", "business_group"):
         value = cfg.get(kind, PROGRAM_FILTER_DEFAULTS.get(program, {}).get(kind, "All")) or "All"
         selected[kind] = [] if value == "All" else [value]
