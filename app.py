@@ -3110,6 +3110,19 @@ else:
     page=st.session_state["dashboard_page"]
 settings["dashboard_section"]=main_section
 
+def _config_filter_values(value):
+    """Normalize legacy single values and multi-select values to filter lists."""
+    if value is None:
+        return []
+    values=value if isinstance(value,(list,tuple,set)) else [value]
+    return [str(item).strip() for item in values
+            if str(item).strip() and str(item).strip().casefold()!="all"]
+
+def _config_multiselect_choices(value, options):
+    """Return valid multi-select choices, using All as the no-filter sentinel."""
+    selected=[item for item in _config_filter_values(value) if item in options]
+    return selected or ["All"]
+
 # ── TAB BULAN untuk Program Push ─────────────────────────────────────────────
 if main_section=="Program Push":
     _tab_months   = list(MONTHS.values())
@@ -3142,19 +3155,6 @@ if main_section=="Program Push":
                     settings["push_month_tab_idx"] = _ti
                     save_settings(settings)
                     st.rerun()
-
-def _config_filter_values(value):
-    """Normalize legacy single values and multi-select values to filter lists."""
-    if value is None:
-        return []
-    values=value if isinstance(value,(list,tuple,set)) else [value]
-    return [str(item).strip() for item in values
-            if str(item).strip() and str(item).strip().casefold()!="all"]
-
-def _config_multiselect_choices(value, options):
-    """Return valid multi-select choices, using All as the no-filter sentinel."""
-    selected=[item for item in _config_filter_values(value) if item in options]
-    return selected or ["All"]
 
     # ── Load konfigurasi per bulan ────────────────────────────────────────
     _pbm_cfg = settings.setdefault("program_config_by_month", {})
