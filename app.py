@@ -6256,7 +6256,7 @@ elif main_section=="Report":
         st.stop()
     elif report_submenu=="Report Harian":
         st.markdown(f"#### 🗓️ Report Harian · Cabang {ACTIVE_BRANCH_NAME}")
-        st.caption("Upload kedisiplinan per posisi, lalu lengkapi target DOT dan isu/insight sebelum generate report.")
+        st.caption("Upload target call dan actual RC per posisi. Act EC harian dan KUM dihitung otomatis dari transaksi database sesuai Sales Person Title dan tanggal report.")
         report_date=st.date_input("Tanggal report",value=pd.Timestamp.now().date(),key="daily_report_date")
         report_date_key=report_date.isoformat()
         _daily_report_settings=settings.setdefault("daily_report_inputs",{}).setdefault(report_date_key,{})
@@ -6292,7 +6292,7 @@ elif main_section=="Report":
                            "template_kedisiplinan_report_harian.xlsx",
                            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
                            key="daily_discipline_template_xlsx")
-        st.caption("Isi dua sheet: Kedisiplinan Harian dan Kedisiplinan KUM. Persentase dihitung dari actual ÷ target.")
+        st.caption("Isi target call dan Act RC pada dua sheet. Act EC otomatis diambil dari transaksi positif per Sales Person Title; % RC dan % EC dihitung terhadap target.")
         discipline_upload=st.file_uploader("Upload file kedisiplinan Excel (.xlsx)",type=["xlsx"],key="daily_discipline_upload")
         def _normalize_discipline_sheet(raw_frame,period_kind,allow_legacy=False):
             _lookup={key(column):column for column in raw_frame.columns}
@@ -6304,7 +6304,6 @@ elif main_section=="Report":
             _actual_rc=_find(["Act KUM RC","Actual KUM RC","Act Kum RC","Actual RC","Act RC"] if _is_kum else ["Act RC","Actual RC"])
             _actual_ec=_find(["Act KUM EC","Actual KUM EC","Act Kum EC","Actual EC","Act EC"] if _is_kum else ["Act EC","Actual EC"])
             _required=[("Salesman Position",_position),("Tgt Call KUM" if _is_kum else "Tgt Call Day",_target),("Act KUM RC" if _is_kum else "Act RC",_actual_rc)]
-            if not allow_legacy: _required.append(("Act KUM EC" if _is_kum else "Act EC",_actual_ec))
             _missing=[label for label,value in _required if value is None]
             if _missing: raise ValueError("Kolom sheet "+("Kedisiplinan KUM" if _is_kum else "Kedisiplinan Harian")+" belum lengkap: "+", ".join(_missing))
             _target_name="Tgt Call KUM" if _is_kum else "Tgt Call Day"
@@ -6367,6 +6366,51 @@ elif main_section=="Report":
             st.info("Unduh template Excel, isi kedua sheet kedisiplinan, lalu upload untuk mengisi report.")
         if discipline_kum_df is None:
             discipline_kum_df=pd.DataFrame(columns=_kum_discipline_headers)
+
+        # Act EC berasal dari relasi yang bertransaksi pada periode, dipasangkan ke Salesman Position.
+        def _daily_ec_by_position(period_start,period_end):
+            _salesperson_col=col(df,"salesperson")
+            _sales_col=col(df,"sales")
+            _transaction_date_col=col(df,"date")
+            if not (_salesperson_col and _sales_col and _transaction_date_col):
+                return {},False
+            _work=df.copy()
+            _dates=pd.to_datetime(_work[_transaction_date_col],errors="coerce")
+            _mask=_dates.dt.date.ge(period_start)&_dates.dt.date.le(period_end)
+            if _daily_bg_col and daily_business_group!="Semua Bisnis Group":
+                _mask &= _work[_daily_bg_col].astype(str).str.strip().eq(daily_business_group)
+            _amounts=pd.to_numeric(_work[_sales_col],errors="coerce").fillna(0)
+            _work=_work.loc[_mask & _amounts.gt(0)].copy()
+            if _work.empty: return {},True
+            _work["_report_position_key"]=_work[_salesperson_col].astype("string").str.strip().str.casefold()
+            _work=_work[_work["_report_position_key"].notna()&_work["_report_position_key"].ne("")]
+            _customer_col=col(_work,"customer")
+            if _customer_col:
+                _work["_report_customer_key"]=_work[_customer_col].astype("string").str.strip()
+                _work=_work[_work["_report_customer_key"].notna()&_work["_report_customer_key"].ne("")]
+                _counts=_work.groupby("_report_position_key")["_report_customer_key"].nunique()
+            else:
+                _counts=_work.groupby("_report_position_key").size()
+            return _counts.to_dict(),True
+
+        _kum_period_start=report_date.replace(day=1)
+        _daily_ec_counts,_daily_ec_available=_daily_ec_by_position(report_date,report_date)
+        _kum_ec_counts,_kum_ec_available=_daily_ec_by_position(_kum_period_start,report_date)
+        for _discipline_frame,_ec_column,_target_column,_counts in [
+            (discipline_daily_df,"Act EC","Tgt Call Day",_daily_ec_counts),
+            (discipline_kum_df,"Act KUM EC","Tgt Call KUM",_kum_ec_counts),
+        ]:
+            if not _discipline_frame.empty:
+                _position_keys=_discipline_frame["Salesman Position"].astype("string").str.strip().str.casefold()
+                _discipline_frame[_ec_column]=_position_keys.map(_counts).fillna(0).astype(int)
+                _targets=pd.to_numeric(_discipline_frame[_target_column],errors="coerce").fillna(0)
+                _discipline_frame["% EC"]=(
+                    _discipline_frame[_ec_column].div(_targets.where(_targets.ne(0))).mul(100).fillna(0)
+                )
+        if not (_daily_ec_available and _kum_ec_available):
+            st.warning("Act EC otomatis belum tersedia karena kolom Sales Person Title, tanggal, atau Sales Value Gross tidak ditemukan pada database.")
+        else:
+            st.caption("Act EC dihitung otomatis dari transaksi bernilai positif per Sales Person Title; KUM dihitung dari tanggal 1 sampai tanggal report. % EC = Act EC ÷ target call.")
         if not discipline_daily_df.empty:
             st.markdown("**Kedisiplinan Harian**")
             st.dataframe(discipline_daily_df,width="stretch",hide_index=True,
