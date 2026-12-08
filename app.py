@@ -1204,7 +1204,8 @@ SETTINGS_PATH=APP_DIR/"dashboard_settings.json" if ACTIVE_BRANCH_CODE=="BDG" els
 PROGRAM_TARGET_DIR=APP_DIR/"saved_program_targets" if ACTIVE_BRANCH_CODE=="BDG" else BRANCH_DATA_DIR/"saved_program_targets"
 SAVED_TARGET_DIR=APP_DIR if ACTIVE_BRANCH_CODE=="BDG" else BRANCH_DATA_DIR
 OVERVIEW_DATA_DIR=APP_DIR if ACTIVE_BRANCH_CODE=="BDG" else BRANCH_DATA_DIR
-DAILY_DISCIPLINE_PATH=APP_DIR/"daily_discipline_latest.csv" if ACTIVE_BRANCH_CODE=="BDG" else BRANCH_DATA_DIR/"daily_discipline_latest.csv"
+DAILY_DISCIPLINE_PATH=APP_DIR/"daily_discipline_latest.xlsx" if ACTIVE_BRANCH_CODE=="BDG" else BRANCH_DATA_DIR/"daily_discipline_latest.xlsx"
+DAILY_DISCIPLINE_LEGACY_PATH=APP_DIR/"daily_discipline_latest.csv" if ACTIVE_BRANCH_CODE=="BDG" else BRANCH_DATA_DIR/"daily_discipline_latest.csv"
 VISIT_LOG_PATH=APP_DIR/"visit_log.csv" if ACTIVE_BRANCH_CODE=="BDG" else BRANCH_DATA_DIR/"visit_log.csv"
 def _restore_drive_state():
     """Load authoritative branch settings from MongoDB and restore other files once."""
@@ -1258,11 +1259,16 @@ def _restore_drive_state():
         return
     if use_operational_db:
         try:
-            for path,name in ((VISIT_LOG_PATH,"visit_log.csv"),(DAILY_DISCIPLINE_PATH,"daily_discipline_latest.csv")):
+            for path,name in ((VISIT_LOG_PATH,"visit_log.csv"),(DAILY_DISCIPLINE_PATH,"daily_discipline_latest.xlsx")):
                 payload=_operational_db_load(name,ACTIVE_BRANCH_CODE)
                 if payload is not None:
                     path.parent.mkdir(parents=True,exist_ok=True)
                     path.write_bytes(payload)
+                elif path==DAILY_DISCIPLINE_PATH:
+                    _legacy_payload=_operational_db_load("daily_discipline_latest.csv",ACTIVE_BRANCH_CODE)
+                    if _legacy_payload is not None:
+                        DAILY_DISCIPLINE_LEGACY_PATH.parent.mkdir(parents=True,exist_ok=True)
+                        DAILY_DISCIPLINE_LEGACY_PATH.write_bytes(_legacy_payload)
         except Exception as exc:
             st.warning(f"Data operasional tidak dapat dimuat dari MongoDB Atlas; salinan lokal tetap digunakan. Jenis error: {type(exc).__name__}. Periksa MONGODB_URI dan akses jaringan Atlas.")
     if not st.secrets.get("gcp_service_account"):
@@ -1273,7 +1279,7 @@ def _restore_drive_state():
         (OVERVIEW_DATA_DIR/"overview_fixed_call.xlsx","overview_fixed_call.xlsx","overview"),
     ]
     if not use_operational_db:
-        files[1:1]=[(VISIT_LOG_PATH,"visit_log.csv","visit_logs"),(DAILY_DISCIPLINE_PATH,"daily_discipline_latest.csv","reports")]
+        files[1:1]=[(VISIT_LOG_PATH,"visit_log.csv","visit_logs"),(DAILY_DISCIPLINE_PATH,"daily_discipline_latest.xlsx","reports"),(DAILY_DISCIPLINE_LEGACY_PATH,"daily_discipline_latest.csv","reports")]
     try:
         for path,name,category in files:
             _drive_download_to_path(name,path,category,ACTIVE_BRANCH_CODE)
@@ -6261,96 +6267,165 @@ elif main_section=="Report":
         _daily_bg_default=_daily_bg_saved if _daily_bg_saved in _daily_bg_choices else "Semua Bisnis Group"
         daily_business_group=st.selectbox("Bisnis Group report harian",_daily_bg_choices,index=_daily_bg_choices.index(_daily_bg_default),key=f"daily_report_business_group_{report_date_key}")
 
-        st.markdown("##### 1. Kedisiplinan")
-        discipline_upload=st.file_uploader("Upload data kedisiplinan (.xlsx / .csv)",type=["xlsx","xls","csv"],key="daily_discipline_upload")
-        _discipline_template=pd.DataFrame(columns=["CBG","Salesman Position","TGT RC","ACT"])
-        st.download_button("Unduh template kedisiplinan CSV",_discipline_template.to_csv(index=False).encode("utf-8-sig"),"template_kedisiplinan_report_harian.csv","text/csv",key="daily_discipline_template")
-        discipline_df=None
+        st.markdown("##### 1. Kedisiplinan Harian dan KUM")
+        _daily_discipline_headers=["Salesman Position","Tgt Call Day","Act RC","Act EC","% RC","% EC"]
+        _kum_discipline_headers=["Salesman Position","Tgt Call KUM","Act KUM RC","Act KUM EC","% RC","% EC"]
+        _template_buffer=io.BytesIO()
+        with pd.ExcelWriter(_template_buffer,engine="openpyxl") as _template_writer:
+            pd.DataFrame(columns=_daily_discipline_headers).to_excel(_template_writer,index=False,sheet_name="Kedisiplinan Harian")
+            pd.DataFrame(columns=_kum_discipline_headers).to_excel(_template_writer,index=False,sheet_name="Kedisiplinan KUM")
+            for _sheet_name in ["Kedisiplinan Harian","Kedisiplinan KUM"]:
+                _ws=_template_writer.sheets[_sheet_name]
+                _ws.freeze_panes="A2"
+                _ws.auto_filter.ref="A1:F201"
+                for _cell in _ws[1]:
+                    _cell.font=_cell.font.copy(bold=True,color="FFFFFF")
+                    _cell.fill=__import__("openpyxl").styles.PatternFill("solid",fgColor="17365D")
+                for _row in range(2,202):
+                    _ws.cell(_row,5).value=f'=IFERROR(C{_row}/B{_row},0)'
+                    _ws.cell(_row,6).value=f'=IFERROR(D{_row}/B{_row},0)'
+                    _ws.cell(_row,5).number_format="0.0%"
+                    _ws.cell(_row,6).number_format="0.0%"
+                for _col_letter,_width in {"A":30,"B":20,"C":18,"D":18,"E":14,"F":14}.items():
+                    _ws.column_dimensions[_col_letter].width=_width
+        st.download_button("Unduh template kedisiplinan Excel (.xlsx)",_template_buffer.getvalue(),
+                           "template_kedisiplinan_report_harian.xlsx",
+                           "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                           key="daily_discipline_template_xlsx")
+        st.caption("Isi dua sheet: Kedisiplinan Harian dan Kedisiplinan KUM. Persentase dihitung dari actual ÷ target.")
+        discipline_upload=st.file_uploader("Upload file kedisiplinan Excel (.xlsx)",type=["xlsx"],key="daily_discipline_upload")
+        def _normalize_discipline_sheet(raw_frame,period_kind,allow_legacy=False):
+            _lookup={key(column):column for column in raw_frame.columns}
+            def _find(names):
+                return next((_lookup[key(name)] for name in names if key(name) in _lookup),None)
+            _is_kum=period_kind=="kum"
+            _position=_find(["Salesman Position","Sales Person Title","Sales Person Position","Position"])
+            _target=_find(["Tgt Call KUM","Target Call KUM","Tgt Call Kum","Target Call Kum"] if _is_kum else ["Tgt Call Day","Target Call Day","TGT Call Day","Target Call"])
+            _actual_rc=_find(["Act KUM RC","Actual KUM RC","Act Kum RC","Actual RC","Act RC"] if _is_kum else ["Act RC","Actual RC"])
+            _actual_ec=_find(["Act KUM EC","Actual KUM EC","Act Kum EC","Actual EC","Act EC"] if _is_kum else ["Act EC","Actual EC"])
+            _required=[("Salesman Position",_position),("Tgt Call KUM" if _is_kum else "Tgt Call Day",_target),("Act KUM RC" if _is_kum else "Act RC",_actual_rc)]
+            if not allow_legacy: _required.append(("Act KUM EC" if _is_kum else "Act EC",_actual_ec))
+            _missing=[label for label,value in _required if value is None]
+            if _missing: raise ValueError("Kolom sheet "+("Kedisiplinan KUM" if _is_kum else "Kedisiplinan Harian")+" belum lengkap: "+", ".join(_missing))
+            _target_name="Tgt Call KUM" if _is_kum else "Tgt Call Day"
+            _rc_name="Act KUM RC" if _is_kum else "Act RC"
+            _ec_name="Act KUM EC" if _is_kum else "Act EC"
+            _out=pd.DataFrame({
+                "Salesman Position":raw_frame[_position].astype("string").str.strip(),
+                _target_name:pd.to_numeric(raw_frame[_target],errors="coerce").fillna(0),
+                _rc_name:pd.to_numeric(raw_frame[_actual_rc],errors="coerce").fillna(0),
+                _ec_name:pd.to_numeric(raw_frame[_actual_ec],errors="coerce").fillna(0) if _actual_ec else 0,
+            })
+            _out=_out[_out["Salesman Position"].notna()&_out["Salesman Position"].astype(str).str.strip().ne("")].copy()
+            _denom=_out[_target_name].replace(0,pd.NA)
+            _out["% RC"]=(_out[_rc_name].div(_denom)*100).fillna(0)
+            _out["% EC"]=(_out[_ec_name].div(_denom)*100).fillna(0)
+            return _out[["Salesman Position",_target_name,_rc_name,_ec_name,"% RC","% EC"]]
+        def _read_discipline_workbook(payload):
+            _xls=pd.ExcelFile(io.BytesIO(payload))
+            _kum_sheet=next((name for name in _xls.sheet_names if "kum" in key(name) or "kumulatif" in key(name)),None)
+            _daily_sheet=next((name for name in _xls.sheet_names if ("harian" in key(name) or "day" in key(name)) and name!=_kum_sheet),None)
+            if _daily_sheet is None:
+                _daily_sheet=next((name for name in _xls.sheet_names if name!=_kum_sheet),None)
+            if _daily_sheet is None or _kum_sheet is None:
+                raise ValueError("File Excel wajib memiliki sheet Kedisiplinan Harian dan Kedisiplinan KUM.")
+            _daily_raw=pd.read_excel(_xls,sheet_name=_daily_sheet)
+            _kum_raw=pd.read_excel(_xls,sheet_name=_kum_sheet)
+            return (_normalize_discipline_sheet(_daily_raw,"day"),
+                    _normalize_discipline_sheet(_kum_raw,"kum"))
+        discipline_daily_df=None
+        discipline_kum_df=None
         if discipline_upload is not None:
             try:
-                discipline_df=read_uploaded_file(discipline_upload.name,discipline_upload.getvalue())
-                discipline_lookup={key(c):c for c in discipline_df.columns}
-                def _discipline_col(names):
-                    return next((discipline_lookup[key(name)] for name in names if key(name) in discipline_lookup),None)
-                _position_col=_discipline_col(["Salesman Position","Salesman Position Name","Sales Person Position","Position","CBG / Salesman Position","Sales Person Title"])
-                _target_rc_col=_discipline_col(["TGT RC","Target RC","TGT","Target"])
-                _actual_rc_col=_discipline_col(["ACT","Actual","Actual RC"])
-                _cbg_col=_discipline_col(["CBG","Cabang"])
-                _discipline_missing=[label for label,col_value in [("Salesman Position",_position_col),("TGT RC",_target_rc_col),("ACT",_actual_rc_col)] if not col_value]
-                if _discipline_missing:
-                    st.error("Kolom upload kedisiplinan belum lengkap: "+", ".join(_discipline_missing))
-                    discipline_df=None
-                else:
-                    _discipline_rename={_position_col:"Salesman Position",_target_rc_col:"TGT RC",_actual_rc_col:"ACT"}
-                    if _cbg_col: _discipline_rename[_cbg_col]="CBG"
-                    discipline_df=discipline_df.rename(columns=_discipline_rename)
-                    _discipline_keep=[c for c in ["CBG","Salesman Position","TGT RC","ACT"] if c in discipline_df.columns]
-                    discipline_df=discipline_df[_discipline_keep].copy()
-                    discipline_df["TGT RC"]=pd.to_numeric(discipline_df["TGT RC"],errors="coerce").fillna(0)
-                    discipline_df["ACT"]=pd.to_numeric(discipline_df["ACT"],errors="coerce").fillna(0)
-                    DAILY_DISCIPLINE_PATH.parent.mkdir(parents=True,exist_ok=True)
-                    _discipline_csv=discipline_df.to_csv(index=False).encode("utf-8-sig")
-                    DAILY_DISCIPLINE_PATH.write_bytes(_discipline_csv)
-                    if _operational_db_url():
-                        try: _operational_db_save(DAILY_DISCIPLINE_PATH.name,_discipline_csv,ACTIVE_BRANCH_CODE)
-                        except Exception: st.error("Data kedisiplinan tersimpan lokal, tetapi gagal tersinkron ke database Atlas. Periksa MONGODB_URI dan akses Atlas.")
-                    elif st.secrets.get("gcp_service_account"):
-                        try: _drive_upload_bytes(DAILY_DISCIPLINE_PATH.name,_discipline_csv,"text/csv","reports",ACTIVE_BRANCH_CODE)
-                        except Exception as exc: st.error(f"Data kedisiplinan tersimpan lokal, tetapi gagal disinkronkan ke Google Drive: {exc}")
+                _discipline_bytes=discipline_upload.getvalue()
+                discipline_daily_df,discipline_kum_df=_read_discipline_workbook(_discipline_bytes)
+                DAILY_DISCIPLINE_PATH.parent.mkdir(parents=True,exist_ok=True)
+                DAILY_DISCIPLINE_PATH.write_bytes(_discipline_bytes)
+                if _operational_db_url():
+                    try: _operational_db_save(DAILY_DISCIPLINE_PATH.name,_discipline_bytes,ACTIVE_BRANCH_CODE)
+                    except Exception: st.error("Data kedisiplinan tersimpan lokal, tetapi gagal tersinkron ke MongoDB Atlas.")
+                elif st.secrets.get("gcp_service_account"):
+                    try: _drive_upload_bytes(DAILY_DISCIPLINE_PATH.name,_discipline_bytes,"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet","reports",ACTIVE_BRANCH_CODE)
+                    except Exception as exc: st.error(f"Data kedisiplinan tersimpan lokal, tetapi gagal disinkronkan ke Google Drive: {exc}")
             except Exception as _discipline_error:
                 st.error(f"File kedisiplinan tidak dapat dibaca: {_discipline_error}")
-        if discipline_df is None:
-            _discipline_saved=DAILY_DISCIPLINE_PATH
-            if _discipline_saved.exists():
-                try: discipline_df=pd.read_csv(_discipline_saved)
-                except Exception: discipline_df=None
-        if discipline_df is None:
-            discipline_df=pd.DataFrame(columns=["CBG","Salesman Position","TGT RC","ACT"])
-            st.info("Upload file dengan kolom Salesman Position, TGT RC, dan ACT untuk mengisi bagian kedisiplinan.")
-        if not discipline_df.empty:
-            _discipline_signature=hashlib.sha256(discipline_df.to_csv(index=False).encode("utf-8")).hexdigest()[:12]
-            st.caption(f"{len(discipline_df):,} posisi kedisiplinan siap dimasukkan ke report.")
-            discipline_df=st.data_editor(discipline_df,width="stretch",hide_index=True,num_rows="dynamic",key=f"daily_discipline_editor_{report_date_key}_{_discipline_signature}",column_config={"TGT RC":st.column_config.NumberColumn(format="%,.0f"),"ACT":st.column_config.NumberColumn(format="%,.0f")})
+        if discipline_daily_df is None:
+            if DAILY_DISCIPLINE_PATH.exists():
+                try:
+                    discipline_daily_df,discipline_kum_df=_read_discipline_workbook(DAILY_DISCIPLINE_PATH.read_bytes())
+                except Exception as _saved_discipline_error:
+                    st.warning(f"File kedisiplinan tersimpan tidak dapat dibaca: {_saved_discipline_error}")
+            if discipline_daily_df is None and DAILY_DISCIPLINE_LEGACY_PATH.exists():
+                try:
+                    _legacy_discipline=pd.read_csv(DAILY_DISCIPLINE_LEGACY_PATH)
+                    discipline_daily_df=_normalize_discipline_sheet(_legacy_discipline,"day",allow_legacy=True)
+                    discipline_kum_df=pd.DataFrame(columns=_kum_discipline_headers)
+                except Exception: pass
+        if discipline_daily_df is None:
+            discipline_daily_df=pd.DataFrame(columns=_daily_discipline_headers)
+            discipline_kum_df=pd.DataFrame(columns=_kum_discipline_headers)
+            st.info("Unduh template Excel, isi kedua sheet kedisiplinan, lalu upload untuk mengisi report.")
+        if discipline_kum_df is None:
+            discipline_kum_df=pd.DataFrame(columns=_kum_discipline_headers)
+        if not discipline_daily_df.empty:
+            st.markdown("**Kedisiplinan Harian**")
+            st.dataframe(discipline_daily_df,width="stretch",hide_index=True,
+                         column_config={column:st.column_config.NumberColumn(format="%.1f%%") for column in ["% RC","% EC"]})
+        if not discipline_kum_df.empty:
+            st.markdown("**Kedisiplinan KUM**")
+            st.dataframe(discipline_kum_df,width="stretch",hide_index=True,
+                         column_config={column:st.column_config.NumberColumn(format="%.1f%%") for column in ["% RC","% EC"]})
 
         st.markdown("##### 2. Program PUSH · Actual mengikuti Summary Program")
         push_daily_rows=[]
         _summary_month_index=int(st.session_state.get("push_month_tab_idx",pd.Timestamp.now().month-1))
         _summary_month_index=min(max(_summary_month_index,0),11)
         _summary_program_month=list(MONTHS.values())[_summary_month_index]
-        _summary_programs=[p for p in settings.get("programs",PROGRAMS) if p in PROGRAMS] or PROGRAMS
+        _summary_programs=settings.get("programs_by_month",{}).get(_summary_program_month,settings.get("programs",PROGRAMS))
+        _summary_programs=[p for p in _summary_programs if p in PROGRAMS or p in settings.get("custom_programs",[])]
+        if not _summary_programs: _summary_programs=PROGRAMS
         for _report_program in _summary_programs:
             _report_selected={"year":[],"month":[],"principal_name":[],"principal":[],"channel_group":[],"business_group":[],"product_code":[],"product":[],"metric":"Total Relasi Beli Transaksi"}
             _report_selected=apply_active_program_config(_report_program,_report_selected)
             _report_scoped,_report_actual,_report_target,_report_achievement,_report_deviation,_=calculate_program_kpi(_report_program,_report_selected)
-            push_daily_rows.append({"Nama program":program_label(_report_program,month=_summary_program_month),"Metric":_report_selected["metric"],"Target":_report_target or 0,"Actual":_report_actual or 0,"A/T":_report_achievement})
+            push_daily_rows.append({"Nama program":program_label(_report_program,month=_summary_program_month),"Metric":_report_selected["metric"],"Actual":_report_actual or 0,"Target":_report_target or 0,"A/T":_report_achievement})
         push_daily_df=pd.DataFrame(push_daily_rows)
         if not push_daily_df.empty:
-            st.dataframe(push_daily_df.drop(columns=["Metric"]),width="stretch",hide_index=True,column_config={"Target":st.column_config.NumberColumn(format="%,.0f"),"Actual":st.column_config.NumberColumn(format="%,.0f"),"A/T":st.column_config.NumberColumn(format="%.1f%%")})
+            st.dataframe(push_daily_df[["Nama program","Actual","Target","A/T"]],width="stretch",hide_index=True,column_config={"Target":st.column_config.NumberColumn(format="%,.0f"),"Actual":st.column_config.NumberColumn(format="%,.0f"),"A/T":st.column_config.NumberColumn(format="%.1f%%")})
 
-        st.markdown("##### 3. Sales KUM Gross")
-        st.caption(f"Kumulatif transaksi tanggal 1–{report_date:%d/%m/%Y} · Bisnis Group: {daily_business_group}.")
+        st.markdown("##### KUM")
+        st.caption(f"Kumulatif tanggal 1–{report_date:%d/%m/%Y} · Bisnis Group: {daily_business_group}.")
         _report_sales_col=col(df,"sales"); _report_date_col=col(df,"date"); _report_target_value_col=col(df,"target_value")
-        sales_kum_actual=0.0; sales_kum_target=0.0; dot_daily_sales_actual=0.0
+        _report_pid_col=col(df,"principal"); _report_bg_col=col(df,"business_group")
+        sales_non_chw_actual=0.0; sales_non_chw_target=0.0
+        sales_chw_actual=0.0; sales_chw_target=0.0
         if _report_sales_col and _report_date_col:
-            _report_sales_data=df.copy()
+            _report_sales_data=df
             _report_dates=pd.to_datetime(_report_sales_data[_report_date_col],errors="coerce")
             _report_period_mask=(_report_dates.dt.year.eq(report_date.year)&_report_dates.dt.month.eq(report_date.month)&_report_dates.dt.date.le(report_date))
-            _report_bg_col=col(_report_sales_data,"business_group")
             if daily_business_group!="Semua Bisnis Group" and _report_bg_col:
                 _report_period_mask &= _report_sales_data[_report_bg_col].astype(str).str.strip().eq(daily_business_group)
-            _report_sales_scope=_report_sales_data.loc[_report_period_mask]
-            sales_kum_actual=float(pd.to_numeric(_report_sales_scope[_report_sales_col],errors="coerce").fillna(0).sum())
-            _report_day_scope=_report_sales_data.loc[_report_period_mask & _report_dates.dt.date.eq(report_date)]
-            dot_daily_sales_actual=float(pd.to_numeric(_report_day_scope[_report_sales_col],errors="coerce").fillna(0).sum())
+            _report_sales_scope=_report_sales_data.loc[_report_period_mask].copy()
+            if _report_pid_col:
+                _report_pid_values=_report_sales_scope[_report_pid_col].astype("string").str.strip().str.upper()
+                _report_non_chw=_report_sales_scope[_report_pid_values.ne("CHW")]
+                _report_chw=_report_sales_scope[_report_pid_values.eq("CHW")]
+            else:
+                _report_non_chw=_report_sales_scope
+                _report_chw=_report_sales_scope.iloc[0:0]
+                st.warning("Kolom Principal ID tidak ditemukan; SALES CHW tidak dapat dihitung dan semua penjualan masuk SALES NON CHW.")
+            sales_non_chw_actual=float(pd.to_numeric(_report_non_chw[_report_sales_col],errors="coerce").fillna(0).sum())
+            sales_chw_actual=float(pd.to_numeric(_report_chw[_report_sales_col],errors="coerce").fillna(0).sum())
             if _report_target_value_col:
-                sales_kum_target=float(pd.to_numeric(_report_sales_scope[_report_target_value_col],errors="coerce").fillna(0).sum())
-        sales_kum_achievement=sales_kum_actual/sales_kum_target*100 if sales_kum_target else None
-        if not _report_sales_col or not _report_date_col:
-            st.warning("Kolom Sales Value Gross atau tanggal tidak ditemukan; nilai Sales KUM Gross akan menjadi 0.")
-        sales_kum_cols=st.columns(3)
-        sales_kum_cols[0].metric("Target Sales KUM Gross",f"{sales_kum_target:,.0f}")
-        sales_kum_cols[1].metric("Actual Sales KUM Gross",f"{sales_kum_actual:,.0f}")
-        sales_kum_cols[2].metric("A/T Sales KUM Gross",f"{sales_kum_achievement:,.1f}%" if sales_kum_achievement is not None else "—")
+                sales_non_chw_target=float(pd.to_numeric(_report_non_chw[_report_target_value_col],errors="coerce").fillna(0).sum())
+                sales_chw_target=float(pd.to_numeric(_report_chw[_report_target_value_col],errors="coerce").fillna(0).sum())
+        sales_non_chw_achievement=sales_non_chw_actual/sales_non_chw_target*100 if sales_non_chw_target else None
+        sales_chw_achievement=sales_chw_actual/sales_chw_target*100 if sales_chw_target else None
+        sales_kum_cols=st.columns(2)
+        with sales_kum_cols[0]:
+            st.metric("SALES NON CHW · Act / Target / A/T",f"{sales_non_chw_actual:,.0f} / {sales_non_chw_target:,.0f} / {sales_non_chw_achievement:.1f}%" if sales_non_chw_achievement is not None else f"{sales_non_chw_actual:,.0f} / {sales_non_chw_target:,.0f} / —")
+        with sales_kum_cols[1]:
+            st.metric("SALES CHW · Act / Target / A/T",f"{sales_chw_actual:,.0f} / {sales_chw_target:,.0f} / {sales_chw_achievement:.1f}%" if sales_chw_achievement is not None else f"{sales_chw_actual:,.0f} / {sales_chw_target:,.0f} / —")
 
         st.markdown("##### 4. DOT")
         _dot_bg_col=col(df,"business_group")
@@ -6373,56 +6448,81 @@ elif main_section=="Report":
                 dot_monthly_target=float(pd.to_numeric(df.loc[_dot_month_mask,_dot_target_col],errors="coerce").fillna(0).sum())
         dot_target=dot_monthly_target*0.05
         dot_actual=dot_daily_sales_actual
-        _dot_count_default=int(_daily_report_settings.get("dot_count",0))
-        _dot_cols=st.columns(4)
-        with _dot_cols[0]: st.metric("Target DOT harian · 5% target bulanan",f"{dot_target:,.0f}")
-        with _dot_cols[1]: st.metric("Actual sales hari berjalan",f"{dot_actual:,.0f}")
-        with _dot_cols[2]: dot_achievement=dot_actual/dot_target*100 if dot_target else None; st.metric("DOT · Actual / Target",f"{dot_achievement:.1f}%" if dot_achievement is not None else "—")
-        with _dot_cols[3]: dot_count=st.number_input("Jumlah DOT",min_value=0,value=_dot_count_default,step=1,key=f"daily_dot_count_{report_date_key}")
-        st.caption(f"Bisnis Group report: {daily_business_group}. Target DOT = 5% dari total Target Value bulanan grup ini. Actual DOT = Sales Value Gross pada tanggal report untuk grup ini.")
+        _dot_cols=3
+        _dot_metrics=st.columns(_dot_cols)
+        with _dot_metrics[0]: st.metric("DOT · Actual",f"{dot_actual:,.0f}")
+        with _dot_metrics[1]: st.metric("DOT · Target",f"{dot_target:,.0f}")
+        with _dot_metrics[2]: dot_achievement=dot_actual/dot_target*100 if dot_target else None; st.metric("DOT · A/T",f"{dot_achievement:.1f}%" if dot_achievement is not None else "—")
+        dot_reason=st.text_area("Reason tidak on target DOT",value=_daily_report_settings.get("dot_reason",""),height=90,key=f"daily_dot_reason_{report_date_key}",placeholder="Isi penyebab DOT belum mencapai target.")
+        st.caption(f"Bisnis Group report: {daily_business_group}. Target DOT = 5% target bulanan; Actual = Sales Value Gross pada tanggal report.")
 
-        st.markdown("##### 5. Isu dan insight")
-        _issues_value=_daily_report_settings.get("issues","")
-        issues_text=st.text_area("Isi satu isu/insight per baris",value=_issues_value,height=150,key=f"daily_report_issues_{report_date_key}",placeholder="Contoh: RC kejar minimal 98%\nKebutuhan produk belum terpenuhi karena stok kosong")
+        st.markdown("##### 6. Isu dan insight Market hari ini")
+        _market_issue_values=[]
+        _market_issue_cols=st.columns(3)
+        for _issue_index,_issue_col in enumerate(_market_issue_cols,1):
+            with _issue_col:
+                _market_issue_values.append(st.text_input(
+                    f"{_issue_index}. Insight",
+                    value=_daily_report_settings.get(f"market_issue_{_issue_index}",""),
+                    key=f"daily_market_issue_{_issue_index}_{report_date_key}",
+                    placeholder=f"{_issue_index}. Isi isu atau insight market"
+                ))
+        _daily_report_settings["dot_reason"]=dot_reason
+        for _issue_index,_issue_value in enumerate(_market_issue_values,1):
+            _daily_report_settings[f"market_issue_{_issue_index}"]=_issue_value
 
         if st.button("✨ Generate Report Harian",type="primary",key="generate_daily_report"):
             def _daily_money(value):
                 return f"{value/1_000_000:,.1f}Jt" if abs(value)>=1_000_000 else f"{value:,.0f}"
+            def _daily_money(value):
+                return f"{value/1_000_000:,.1f}Jt" if abs(value)>=1_000_000 else f"{value:,.0f}"
+            def _daily_ratio(value):
+                return f"{value:.1f}%" if value is not None else "—"
             _daily_lines=[
                 "Selamat Sore, Pak Tawi dan Pak Dhiki.",
                 "",
-                f"Berikut update one on one dari cab. BDG, {report_date:%d %b %Y}.",
+                f"Berikut update one on one dari cab. {ACTIVE_BRANCH_CODE}, {report_date:%d %b %Y}.",
                 "",
-                "Format:",
-                "",
-                "1. Kedisiplinan : CBG/ Salesman Position / TGT RC / ACT / A/T (KUM)",
+                "1. Kedisiplinan Harian:",
+                "Salesman Position / Tgt Call Day / Act RC / Act EC / % RC / % EC",
             ]
-            for _,_discipline_row in discipline_df.iterrows():
-                _cbg_value=_discipline_row.get("CBG","")
-                _position_value=_discipline_row.get("Salesman Position","")
-                _cbg_text="" if pd.isna(_cbg_value) else str(_cbg_value).strip()
-                _position_text="" if pd.isna(_position_value) else str(_position_value).strip()
-                _tgt_value=pd.to_numeric(_discipline_row.get("TGT RC",0),errors="coerce")
-                _act_value=pd.to_numeric(_discipline_row.get("ACT",0),errors="coerce")
-                _tgt_rc=0.0 if pd.isna(_tgt_value) else float(_tgt_value)
-                _act_rc=0.0 if pd.isna(_act_value) else float(_act_value)
-                _at_rc=_act_rc/_tgt_rc*100 if _tgt_rc else None
-                _daily_lines.append(f"• {_cbg_text+' / ' if _cbg_text else ''}{_position_text} : {_tgt_rc:,.0f}/{_act_rc:,.0f}/{_at_rc:.0f}%" if _at_rc is not None else f"• {_cbg_text+' / ' if _cbg_text else ''}{_position_text} : {_tgt_rc:,.0f}/{_act_rc:,.0f}/—")
-            _daily_lines.extend(["", "2. Program PUSH : Nama program / TGT / ACT / A/T"])
+            for _,_row in discipline_daily_df.iterrows():
+                _daily_lines.append(
+                    f"• {_row['Salesman Position']} / {float(_row['Tgt Call Day']):,.0f} / "
+                    f"{float(_row['Act RC']):,.0f} / {float(_row['Act EC']):,.0f} / "
+                    f"{_daily_ratio(float(_row['% RC']))} / {_daily_ratio(float(_row['% EC']))}"
+                )
+            _daily_lines.extend(["","Kedisiplinan KUM:","Salesman Position / Tgt Call KUM / Act KUM RC / Act KUM EC / % RC / % EC"])
+            for _,_row in discipline_kum_df.iterrows():
+                _daily_lines.append(
+                    f"• {_row['Salesman Position']} / {float(_row['Tgt Call KUM']):,.0f} / "
+                    f"{float(_row['Act KUM RC']):,.0f} / {float(_row['Act KUM EC']):,.0f} / "
+                    f"{_daily_ratio(float(_row['% RC']))} / {_daily_ratio(float(_row['% EC']))}"
+                )
+            _daily_lines.extend(["","2. Eksekusi PUSH : Program / Act / Target / A/T"])
             for _push_row in push_daily_rows:
                 _metric=_push_row["Metric"]
                 _target_text=_daily_money(_push_row["Target"]) if _metric=="Total Sales" else f"{_push_row['Target']:,.0f}"
                 _actual_text=_daily_money(_push_row["Actual"]) if _metric=="Total Sales" else f"{_push_row['Actual']:,.0f}"
-                _at_text=f"{_push_row['A/T']:.0f}%" if _push_row["A/T"] is not None else "—"
-                _daily_lines.append(f"• {_push_row['Nama program']} / {_target_text} / {_actual_text} / {_at_text}")
-            _daily_lines.extend(["", "3. Sales KUM Gross : TGT / Act / A/T", f"• {_daily_money(sales_kum_target)} / {_daily_money(sales_kum_actual)} / {f'{sales_kum_achievement:.0f}%' if sales_kum_achievement is not None else '—'}", "", "4. DOT : Act / Tgt / A/T / Jml DOT", f"• {_daily_money(dot_actual)} / {_daily_money(dot_target)} / {f'{dot_achievement:.0f}%' if dot_achievement is not None else '—'} / {dot_count}x", "", "Isu dan insight pencapaian tidak on target : (RC, PUSH dan Sales)"])
-            _issue_items=[line.strip().lstrip("•- ") for line in issues_text.splitlines() if line.strip()]
-            _daily_lines.extend([f"{index}. {issue}" for index,issue in enumerate(_issue_items,1)] if _issue_items else ["(Belum ada isu/insight yang diisi.)"])
-            _daily_lines.extend(["", "Demikian, Terima kasih."])
-            _daily_report_result="\n".join(_daily_lines)
+                _at_text=_daily_ratio(_push_row["A/T"])
+                _daily_lines.append(f"• {_push_row['Nama program']} / {_actual_text} / {_target_text} / {_at_text}")
+            _daily_lines.extend([
+                "","3. DOT : Act / Target / A/T",
+                f"• {_daily_money(dot_actual)} / {_daily_money(dot_target)} / {_daily_ratio(dot_achievement)}",
+                f"Reason tidak on target DOT: {dot_reason.strip() or '—'}",
+                "","KUM:",
+                "4. SALES NON CHW : Act / Target / A/T",
+                f"• {_daily_money(sales_non_chw_actual)} / {_daily_money(sales_non_chw_target)} / {_daily_ratio(sales_non_chw_achievement)}",
+                "","5. SALES CHW : Act / Target / A/T",
+                f"• {_daily_money(sales_chw_actual)} / {_daily_money(sales_chw_target)} / {_daily_ratio(sales_chw_achievement)}",
+                "","6. Isu dan insight Market hari ini:",
+            ])
+            for _issue_index,_issue_value in enumerate(_market_issue_values,1):
+                _daily_lines.append(f"{_issue_index}. {_issue_value.strip() or '—'}")
+            _daily_lines.extend(["","Demikian, Terima kasih."])
             st.session_state[f"generated_daily_report_{report_date_key}"]=_daily_report_result
             st.session_state[f"daily_report_preview_{report_date_key}"]=_daily_report_result
-            _daily_report_settings.update({"business_group":daily_business_group,"dot_target":dot_target,"dot_actual":dot_actual,"dot_count":dot_count,"issues":issues_text})
+            _daily_report_settings.update({"business_group":daily_business_group,"dot_target":dot_target,"dot_actual":dot_actual,"dot_reason":dot_reason,**{f"market_issue_{_issue_index}":_issue_value for _issue_index,_issue_value in enumerate(_market_issue_values,1)}})
             save_settings(settings)
         _daily_report_result=st.session_state.get(f"generated_daily_report_{report_date_key}")
         if _daily_report_result:
