@@ -6393,6 +6393,35 @@ elif main_section=="Report":
         if not push_daily_df.empty:
             st.dataframe(push_daily_df[["Nama program","Actual","Target","A/T"]],width="stretch",hide_index=True,column_config={"Target":st.column_config.NumberColumn(format="%,.0f"),"Actual":st.column_config.NumberColumn(format="%,.0f"),"A/T":st.column_config.NumberColumn(format="%.1f%%")})
 
+        st.markdown("##### 3. DOT")
+        _dot_bg_col=col(df,"business_group")
+        _dot_date_col=col(df,"date")
+        _dot_sales_col=col(df,"sales")
+        _dot_target_col=col(df,"target_value")
+        dot_daily_sales_actual=0.0
+        dot_monthly_target=0.0
+        if _dot_date_col:
+            _dot_dates=pd.to_datetime(df[_dot_date_col],errors="coerce")
+            _dot_month_mask=_dot_dates.dt.year.eq(report_date.year)&_dot_dates.dt.month.eq(report_date.month)
+            _dot_day_mask=_dot_month_mask&_dot_dates.dt.date.eq(report_date)
+            if _dot_bg_col and daily_business_group!="Semua Bisnis Group":
+                _dot_bg_match=df[_dot_bg_col].astype(str).str.strip().eq(daily_business_group)
+                _dot_month_mask &= _dot_bg_match
+                _dot_day_mask &= _dot_bg_match
+            if _dot_sales_col:
+                dot_daily_sales_actual=float(pd.to_numeric(df.loc[_dot_day_mask,_dot_sales_col],errors="coerce").fillna(0).sum())
+            if _dot_target_col:
+                dot_monthly_target=float(pd.to_numeric(df.loc[_dot_month_mask,_dot_target_col],errors="coerce").fillna(0).sum())
+        dot_target=dot_monthly_target*0.05
+        dot_actual=dot_daily_sales_actual
+        _dot_cols=3
+        _dot_metrics=st.columns(_dot_cols)
+        with _dot_metrics[0]: st.metric("DOT · Actual",f"{dot_actual:,.0f}")
+        with _dot_metrics[1]: st.metric("DOT · Target",f"{dot_target:,.0f}")
+        with _dot_metrics[2]: dot_achievement=dot_actual/dot_target*100 if dot_target else None; st.metric("DOT · A/T",f"{dot_achievement:.1f}%" if dot_achievement is not None else "—")
+        dot_reason=st.text_area("Reason tidak on target DOT",value=_daily_report_settings.get("dot_reason",""),height=90,key=f"daily_dot_reason_{report_date_key}",placeholder="Isi penyebab DOT belum mencapai target.")
+        st.caption(f"Bisnis Group report: {daily_business_group}. Target DOT = 5% target bulanan; Actual = Sales Value Gross pada tanggal report.")
+
         st.markdown("##### KUM")
         st.caption(f"Kumulatif tanggal 1–{report_date:%d/%m/%Y} · Bisnis Group: {daily_business_group}.")
         _report_sales_col=col(df,"sales"); _report_date_col=col(df,"date"); _report_target_value_col=col(df,"target_value")
@@ -6427,35 +6456,6 @@ elif main_section=="Report":
         with sales_kum_cols[1]:
             st.metric("SALES CHW · Act / Target / A/T",f"{sales_chw_actual:,.0f} / {sales_chw_target:,.0f} / {sales_chw_achievement:.1f}%" if sales_chw_achievement is not None else f"{sales_chw_actual:,.0f} / {sales_chw_target:,.0f} / —")
 
-        st.markdown("##### 4. DOT")
-        _dot_bg_col=col(df,"business_group")
-        _dot_date_col=col(df,"date")
-        _dot_sales_col=col(df,"sales")
-        _dot_target_col=col(df,"target_value")
-        dot_daily_sales_actual=0.0
-        dot_monthly_target=0.0
-        if _dot_date_col:
-            _dot_dates=pd.to_datetime(df[_dot_date_col],errors="coerce")
-            _dot_month_mask=_dot_dates.dt.year.eq(report_date.year)&_dot_dates.dt.month.eq(report_date.month)
-            _dot_day_mask=_dot_month_mask&_dot_dates.dt.date.eq(report_date)
-            if _dot_bg_col and daily_business_group!="Semua Bisnis Group":
-                _dot_bg_match=df[_dot_bg_col].astype(str).str.strip().eq(daily_business_group)
-                _dot_month_mask &= _dot_bg_match
-                _dot_day_mask &= _dot_bg_match
-            if _dot_sales_col:
-                dot_daily_sales_actual=float(pd.to_numeric(df.loc[_dot_day_mask,_dot_sales_col],errors="coerce").fillna(0).sum())
-            if _dot_target_col:
-                dot_monthly_target=float(pd.to_numeric(df.loc[_dot_month_mask,_dot_target_col],errors="coerce").fillna(0).sum())
-        dot_target=dot_monthly_target*0.05
-        dot_actual=dot_daily_sales_actual
-        _dot_cols=3
-        _dot_metrics=st.columns(_dot_cols)
-        with _dot_metrics[0]: st.metric("DOT · Actual",f"{dot_actual:,.0f}")
-        with _dot_metrics[1]: st.metric("DOT · Target",f"{dot_target:,.0f}")
-        with _dot_metrics[2]: dot_achievement=dot_actual/dot_target*100 if dot_target else None; st.metric("DOT · A/T",f"{dot_achievement:.1f}%" if dot_achievement is not None else "—")
-        dot_reason=st.text_area("Reason tidak on target DOT",value=_daily_report_settings.get("dot_reason",""),height=90,key=f"daily_dot_reason_{report_date_key}",placeholder="Isi penyebab DOT belum mencapai target.")
-        st.caption(f"Bisnis Group report: {daily_business_group}. Target DOT = 5% target bulanan; Actual = Sales Value Gross pada tanggal report.")
-
         st.markdown("##### 6. Isu dan insight Market hari ini")
         _market_issue_values=[]
         _market_issue_cols=st.columns(3)
@@ -6472,8 +6472,6 @@ elif main_section=="Report":
             _daily_report_settings[f"market_issue_{_issue_index}"]=_issue_value
 
         if st.button("✨ Generate Report Harian",type="primary",key="generate_daily_report"):
-            def _daily_money(value):
-                return f"{value/1_000_000:,.1f}Jt" if abs(value)>=1_000_000 else f"{value:,.0f}"
             def _daily_money(value):
                 return f"{value/1_000_000:,.1f}Jt" if abs(value)>=1_000_000 else f"{value:,.0f}"
             def _daily_ratio(value):
@@ -6520,6 +6518,7 @@ elif main_section=="Report":
             for _issue_index,_issue_value in enumerate(_market_issue_values,1):
                 _daily_lines.append(f"{_issue_index}. {_issue_value.strip() or '—'}")
             _daily_lines.extend(["","Demikian, Terima kasih."])
+            _daily_report_result="\n".join(_daily_lines)
             st.session_state[f"generated_daily_report_{report_date_key}"]=_daily_report_result
             st.session_state[f"daily_report_preview_{report_date_key}"]=_daily_report_result
             _daily_report_settings.update({"business_group":daily_business_group,"dot_target":dot_target,"dot_actual":dot_actual,"dot_reason":dot_reason,**{f"market_issue_{_issue_index}":_issue_value for _issue_index,_issue_value in enumerate(_market_issue_values,1)}})
