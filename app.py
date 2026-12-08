@@ -4430,8 +4430,8 @@ div[data-testid='stElementContainer']:has(.program-config-anchor)
             _sync_config_widget(_allocation_key,_saved_allocation)
             _target_basis=st.selectbox("Basis target per Sales Person Title",_allocation_options,
                                        index=_allocation_options.index(_saved_allocation),key=_allocation_key)
-            if (_saved_allocation=="Manual / upload per Sales Person Title"
-                    and isinstance(_saved_title_overrides,dict) and _saved_title_overrides):
+            _saved_auto_total=_prog_cfg2(_p,"target_total",None)
+            if _saved_auto_total is None and isinstance(_saved_title_overrides,dict) and _saved_title_overrides:
                 _saved_override_amounts=[]
                 for _saved_override_value in _saved_title_overrides.values():
                     try: _saved_override_amount=float(_saved_override_value)
@@ -4442,16 +4442,16 @@ div[data-testid='stElementContainer']:has(.program-config-anchor)
                             else float(math.floor(_saved_override_amount+0.5))
                         )
                 _saved_auto_total=sum(_saved_override_amounts)
-            else:
-                _saved_auto_total=_prog_cfg2(_p,"target_total",_monthly_config_target or 0)
+            if _saved_auto_total is None:
+                _saved_auto_total=_monthly_config_target or 0
             try: _saved_auto_total=float(_saved_auto_total or 0)
             except (TypeError,ValueError): _saved_auto_total=float(_monthly_config_target or 0)
             _auto_total_key=f"pbm2_target_total_{_active_push_month}_{key(_p).replace(' ','_')}"
             _sync_config_widget(_auto_total_key,_saved_auto_total)
             _target_total=st.number_input("Target total program",min_value=0.0,value=max(0.0,_saved_auto_total),
                                           step=100000.0 if _nmetric=="Total Sales" else 1.0,format="%.0f",
-                                          key=_auto_total_key,disabled=_target_basis==_allocation_options[0],
-                                          help="Saat memilih Average, target total ini dialokasikan otomatis ke setiap Sales Person Title sesuai porsi actual historis.")
+                                          key=_auto_total_key,
+                                          help="Target total ini menjadi sumber total Program Push. Pada basis manual, target per title disesuaikan proporsional; Edit Target per Sales Person Title akan memperbarui total ini.")
             st.caption("Average 2026 dihitung dari rata-rata per bulan sebelum bulan target; Average 3 bulan terakhir memakai tiga bulan penuh sebelumnya.")
             _config_week_count=calendar_weeks_in_period(calendar_path,_nyear,_ncalc_month) if _nyear!="All" else 0
             _weekly_week_key=f"pbm2_weekly_week_{_active_push_month}_{key(_p).replace(' ','_')}"
@@ -4843,6 +4843,12 @@ def target_for(scoped,program,selected,title=None,require_explicit=()):
     params={**selected,"program":program}
     if title is not None: params["salesperson"]=str(title)
     overrides={} if selected.get("_skip_title_target_overrides") else _program_title_target_overrides(program,selected)
+    allocation_basis=selected.get("target_allocation_basis","Manual / upload per Sales Person Title")
+    try: configured_total=float(selected.get("target_total",0) or 0)
+    except (TypeError,ValueError): configured_total=0.0
+    if (title is None and allocation_basis=="Manual / upload per Sales Person Title"
+            and configured_total>0 and not selected.get("_skip_configured_total")):
+        return configured_total,"Target total dari Konfigurasi Program"
     if title is None and overrides:
         baseline=title_performance(scoped,program,{**selected,"_skip_title_target_overrides":True})
         if baseline.empty:
@@ -4859,7 +4865,6 @@ def target_for(scoped,program,selected,title=None,require_explicit=()):
         for override_title,value in overrides.items():
             if key(override_title)==title_key:
                 return value,"Target disesuaikan pada konfigurasi"
-    allocation_basis=selected.get("target_allocation_basis","Manual / upload per Sales Person Title")
     if allocation_basis in {"Average 2026 (YTD)","Average 3 bulan terakhir"}:
         try: allocation_total=float(selected.get("target_total",0) or 0)
         except (TypeError,ValueError): allocation_total=0.0
@@ -4939,8 +4944,17 @@ def title_performance(scoped,program,selected):
                              "Deviation":actual-tgt if actual is not None else None})
                 seen.add(key(title))
     allocation_basis=selected.get("target_allocation_basis","Manual / upload per Sales Person Title")
-    if title_col and allocation_basis in {"Average 2026 (YTD)","Average 3 bulan terakhir"}:
-        allocated=auto_target_allocation(program,selected,allocation_basis,selected.get("target_total",0))
+    _configured_manual_total=0.0
+    if allocation_basis=="Manual / upload per Sales Person Title":
+        try: _configured_manual_total=float(selected.get("target_total",0) or 0)
+        except (TypeError,ValueError): _configured_manual_total=0.0
+    _current_target_total=sum(max(0.0,float(row.get("Target",0) or 0)) for row in rows)
+    if title_col and (
+            allocation_basis in {"Average 2026 (YTD)","Average 3 bulan terakhir"}
+            or (_configured_manual_total>0 and _current_target_total<=0)):
+        _fallback_basis=allocation_basis if allocation_basis in {"Average 2026 (YTD)","Average 3 bulan terakhir"} else "Average 3 bulan terakhir"
+        _fallback_total=selected.get("target_total",0) if _fallback_basis==allocation_basis else _configured_manual_total
+        allocated=auto_target_allocation(program,selected,_fallback_basis,_fallback_total)
         historical_filter=dict(selected); historical_filter["year"]=[]; historical_filter["month"]=[]
         historical_titles=filtered_data(historical_filter)
         history_title_col=col(historical_titles,"salesperson")
@@ -4965,6 +4979,27 @@ def title_performance(scoped,program,selected):
         rows.append({"Sales Person Title":title,"Actual":actual,"Target":tgt,
                      "A/T (%)":None,"Deviation":-tgt})
         seen.add(key(title))
+    if rows and _configured_manual_total>0:
+        target_values=pd.Series(
+            [max(0.0,float(row.get("Target",0) or 0)) for row in rows],
+            dtype="float64",
+        )
+        if float(target_values.sum())<=0:
+            fallback=auto_target_allocation(program,selected,"Average 3 bulan terakhir",_configured_manual_total)
+            target_values=pd.Series(
+                [float(fallback.get(key(row["Sales Person Title"]),0)) for row in rows],
+                dtype="float64",
+            )
+        elif selected.get("metric")=="Total Sales":
+            target_values=target_values*(float(_configured_manual_total)/float(target_values.sum()))
+        else:
+            target_values=_allocate_integer_amount(
+                int(math.floor(_configured_manual_total+0.5)),target_values,
+            ).reset_index(drop=True)
+        for index,row in enumerate(rows):
+            row["Target"]=float(target_values.iloc[index])
+            row["A/T (%)"]=row["Actual"]/row["Target"]*100 if row.get("Actual") is not None and row["Target"]>0 else None
+            row["Deviation"]=row["Actual"]-row["Target"] if row.get("Actual") is not None else None
     return pd.DataFrame(rows).sort_values("Actual",ascending=False) if rows else pd.DataFrame()
 
 def append_daily_additions(scoped,by_title,metric):
