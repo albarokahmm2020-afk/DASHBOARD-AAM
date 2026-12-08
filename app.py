@@ -6501,19 +6501,19 @@ elif main_section=="Report":
             st.metric("SALES CHW · Act / Target / A/T",f"{sales_chw_actual:,.0f} / {sales_chw_target:,.0f} / {sales_chw_achievement:.1f}%" if sales_chw_achievement is not None else f"{sales_chw_actual:,.0f} / {sales_chw_target:,.0f} / —")
 
         st.markdown("##### 6. Isu dan insight Market hari ini")
-        _market_issue_values=[]
-        _market_issue_cols=st.columns(3)
-        for _issue_index,_issue_col in enumerate(_market_issue_cols,1):
-            with _issue_col:
-                _market_issue_values.append(st.text_input(
-                    f"{_issue_index}. Insight",
-                    value=_daily_report_settings.get(f"market_issue_{_issue_index}",""),
-                    key=f"daily_market_issue_{_issue_index}_{report_date_key}",
-                    placeholder=f"{_issue_index}. Isi isu atau insight market"
-                ))
+        _legacy_market_issues=[str(_daily_report_settings.get(f"market_issue_{_issue_index}","")).strip() for _issue_index in range(1,4)]
+        _legacy_market_issues=[_issue for _issue in _legacy_market_issues if _issue]
+        _market_issues_default=_daily_report_settings.get("market_issues_text","\n".join(_legacy_market_issues))
+        _market_issues_text=st.text_area(
+            "Isu dan insight (tekan Enter untuk poin berikutnya)",
+            value=_market_issues_default,
+            height=150,
+            key=f"daily_market_issues_{report_date_key}",
+            placeholder="Tulis poin pertama, lalu tekan Enter untuk menambahkan poin berikutnya."
+        )
+        _market_issue_values=[_line.strip().lstrip("•*- ").strip() for _line in _market_issues_text.splitlines() if _line.strip()]
         _daily_report_settings["dot_reason"]=dot_reason
-        for _issue_index,_issue_value in enumerate(_market_issue_values,1):
-            _daily_report_settings[f"market_issue_{_issue_index}"]=_issue_value
+        _daily_report_settings["market_issues_text"]=_market_issues_text
 
         if st.button("✨ Generate Report Harian",type="primary",key="generate_daily_report"):
             def _daily_money(value):
@@ -6560,12 +6560,12 @@ elif main_section=="Report":
                 "","6. Isu dan insight Market hari ini:",
             ])
             for _issue_index,_issue_value in enumerate(_market_issue_values,1):
-                _daily_lines.append(f"{_issue_index}. {_issue_value.strip() or '—'}")
+                _daily_lines.append(f"{_issue_index}. {_issue_value}")
             _daily_lines.extend(["","Demikian, Terima kasih."])
             _daily_report_result="\n".join(_daily_lines)
             st.session_state[f"generated_daily_report_{report_date_key}"]=_daily_report_result
             st.session_state[f"daily_report_preview_{report_date_key}"]=_daily_report_result
-            _daily_report_settings.update({"business_group":daily_business_group,"dot_target":dot_target,"dot_actual":dot_actual,"dot_reason":dot_reason,**{f"market_issue_{_issue_index}":_issue_value for _issue_index,_issue_value in enumerate(_market_issue_values,1)}})
+            _daily_report_settings.update({"business_group":daily_business_group,"dot_target":dot_target,"dot_actual":dot_actual,"dot_reason":dot_reason,"market_issues_text":_market_issues_text})
             save_settings(settings)
         _daily_report_result=st.session_state.get(f"generated_daily_report_{report_date_key}")
         if _daily_report_result:
