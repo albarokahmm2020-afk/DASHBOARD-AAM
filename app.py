@@ -8789,6 +8789,36 @@ elif page=="Program by Sales Person Title":
         })
         scoped,actual,tgt,achievement,deviation,_=calculate_program_kpi(program,selected)
         by_title=title_performance(scoped,program,selected)
+        _sales_title_col=col(df,"salesperson")
+        _title_catalog={}
+        if _sales_title_col:
+            for _raw_title in df[_sales_title_col].dropna().astype(str):
+                _title=str(_raw_title).strip()
+                if key(_title) not in {"","nan","none","<na>"}:
+                    _title_catalog.setdefault(key(_title),_title)
+        for _source_title in by_title.get("Sales Person Title",pd.Series(dtype="string")).dropna().astype(str):
+            _title=str(_source_title).strip()
+            if key(_title) not in {"","nan","none","<na>"}:
+                _title_catalog.setdefault(key(_title),_title)
+        for _source_title in _program_title_target_overrides(program,selected):
+            _title=str(_source_title).strip()
+            if key(_title) not in {"","nan","none","<na>"}:
+                _title_catalog.setdefault(key(_title),_title)
+        _existing_title_rows={}
+        if not by_title.empty:
+            for _,_existing_row in by_title.iterrows():
+                _existing_title_rows[key(_existing_row["Sales Person Title"])]=_existing_row.to_dict()
+        _complete_title_rows=[]
+        for _title_key,_title_name in _title_catalog.items():
+            _existing_row=_existing_title_rows.get(_title_key,{})
+            _title_actual=pd.to_numeric(pd.Series([_existing_row.get("Actual",0)]),errors="coerce").fillna(0).iloc[0]
+            _title_target=pd.to_numeric(pd.Series([_existing_row.get("Target",0)]),errors="coerce").fillna(0).iloc[0]
+            _complete_title_rows.append({
+                "Sales Person Title":_title_name,"Actual":_title_actual,"Target":_title_target,
+                "A/T (%)":_title_actual/_title_target*100 if _title_target else None,
+                "Deviation":_title_actual-_title_target,
+            })
+        by_title=pd.DataFrame(_complete_title_rows,columns=["Sales Person Title","Actual","Target","A/T (%)","Deviation"])
         if by_title.empty:
             st.info("Kolom Sales Person Title belum tersedia pada database.")
         else:
@@ -8829,6 +8859,7 @@ elif page=="Program by Sales Person Title":
                 st.caption("Total Target Program selalu dihitung dari jumlah Target Program per title yang diplot. Ubah target di bawah lalu simpan; pencapaian, deviasi, dan target mingguan akan menyesuaikan.")
                 _target_editor_source=by_title[["Sales Person Title","Target"]].copy()
                 _target_editor_source["Target"]=pd.to_numeric(_target_editor_source["Target"],errors="coerce").fillna(0)
+                _target_editor_source=_target_editor_source.sort_values("Sales Person Title",key=lambda values:values.astype(str).str.casefold(),kind="stable").reset_index(drop=True)
                 with st.form(f"save_{_target_editor_key}"):
                     _edited_title_targets=st.data_editor(
                         _target_editor_source,
@@ -8848,6 +8879,7 @@ elif page=="Program by Sales Person Title":
                     _save_title_targets=st.form_submit_button("Simpan target & update total",type="primary")
                 if _save_title_targets:
                     _new_title_overrides={}
+                    _seen_title_keys=set()
                     _invalid_title_targets=False
                     for _,_target_row in _edited_title_targets.iterrows():
                         _target_title=str(_target_row["Sales Person Title"]).strip()
@@ -8859,14 +8891,18 @@ elif page=="Program by Sales Person Title":
                         if not _target_title or not math.isfinite(_target_value) or _target_value<0:
                             _invalid_title_targets=True
                             break
-                        if key(_target_title) in {key(existing) for existing in _new_title_overrides}:
+                        _title_key=key(_target_title)
+                        if _title_key in _seen_title_keys:
                             st.error(f"Sales Person Title duplikat setelah normalisasi: {_target_title}.")
                             _invalid_title_targets=True
                             break
-                        _new_title_overrides[_target_title]=(
+                        _seen_title_keys.add(_title_key)
+                        _normalized_target=(
                             _target_value if selected["metric"]=="Total Sales"
                             else float(math.floor(_target_value+0.5))
                         )
+                        if _normalized_target>0:
+                            _new_title_overrides[_target_title]=_normalized_target
                     if _invalid_title_targets:
                         st.error("Target harus berupa angka nol atau lebih, dan setiap Sales Person Title harus unik.")
                     else:
@@ -8898,9 +8934,8 @@ elif page=="Program by Sales Person Title":
                 else:
                     st.warning("Jumlah minggu kalender pada periode filter tidak tersedia; TGT WEEKLY mengikuti nilai yang disimpan pada Konfigurasi Program.")
             daily_table=daily_table.rename(columns={"Sales Person Title":"Salesperson_Title","Actual":"ACT","Target":"TGT","A/T (%)":"A/T","Deviation":"DEV"})
-            has_actual=pd.to_numeric(daily_table["ACT"],errors="coerce").fillna(0).ne(0)
-            has_target=pd.to_numeric(daily_table["TGT"],errors="coerce").fillna(0).ne(0)
-            daily_table=daily_table[has_actual|has_target].reset_index(drop=True)
+            has_target=pd.to_numeric(daily_table["TGT"],errors="coerce").fillna(0).gt(0)
+            daily_table=daily_table[has_target].reset_index(drop=True)
             total_actual=0 if actual is None else actual
             total_target=float(pd.to_numeric(by_title["Target"],errors="coerce").fillna(0).sum())
             total_weekly_target=float(pd.to_numeric(by_title["TGT WEEKLY"],errors="coerce").fillna(0).sum())
@@ -8968,7 +9003,9 @@ elif page=="Program by Sales Person Title":
                          column_config=_push_column_config)
             visible_store[program]=visible_columns
             known_store[program]=list(dict.fromkeys(previously_known+all_columns))
-            st.bar_chart(by_title.set_index("Sales Person Title")[["Actual","Target"]])
+            _chart_by_title=by_title[pd.to_numeric(by_title["Target"],errors="coerce").fillna(0).gt(0)]
+            if not _chart_by_title.empty:
+                st.bar_chart(_chart_by_title.set_index("Sales Person Title")[["Actual","Target"]])
         settings.setdefault("filters",{})[program]=selected
         settings["dashboard_page"]=page
         settings.setdefault("programs_by_month",{})[_selection_push_month]=list(programs)
@@ -8981,7 +9018,7 @@ elif page=="Program by Sales Person Title":
                 _prog_insight=[latest_daily_progress(scoped,selected["metric"])] if scoped is not None else []
                 _prog_rek=[f"Actual: {fmt(actual,selected['metric'])} | Target: {fmt(tgt,selected['metric'])} | A/T: {f'{achievement:.1f}%' if achievement else '—'} | Deviasi: {fmt(deviation,selected['metric'])}"]
                 _ppt=build_ppt_program_by_title(
-                    program_label(program), by_title, selected,
+                    program_label(program), by_title[pd.to_numeric(by_title["Target"],errors="coerce").fillna(0).gt(0)], selected,
                     actual, tgt, achievement, deviation, selected["metric"],
                     insight_lines=_prog_insight,
                     rekomendasi_lines=_prog_rek,
