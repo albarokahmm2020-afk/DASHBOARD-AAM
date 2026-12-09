@@ -4658,10 +4658,22 @@ div[data-testid='stElementContainer']:has(.program-config-anchor)
                 _yv=_cfg_new[_prog]["year"]; st.session_state[f"filter_year_{_pkey2}"]=[] if _yv=="All" else [str(_yv)]
                 st.session_state[f"filter_metric_{_pkey2}"]=_cfg_new[_prog]["metric"]
             if save_settings(settings,notify=False):
-                _program_config_save_status=f"Konfigurasi Program Push · {_active_push_month} tersimpan dan sudah diverifikasi di MongoDB."
-                st.session_state["_program_config_save_notice"]={"message":_program_config_save_status,"failed":False}
-                st.session_state["_program_config_reopen_month"]=_active_push_month
-                st.rerun()
+                _verified_settings=st.session_state.get(f"_settings_baseline_{ACTIVE_BRANCH_CODE}",{})
+                _verified_month=_verified_settings.get("program_config_by_month",{}).get(_active_push_month,{})
+                _verify_mismatches=[]
+                for _verify_program,_verify_values in _cfg_new.items():
+                    _verified_program=_verified_month.get(_verify_program,{})
+                    for _verify_field,_verify_value in _verify_values.items():
+                        if _verified_program.get(_verify_field)!=_verify_value:
+                            _verify_mismatches.append(f"{_verify_program}: {_verify_field}")
+                if _verify_mismatches:
+                    _program_config_save_status="MongoDB menerima konfigurasi, tetapi hasil baca ulang tidak sama untuk "+", ".join(_verify_mismatches[:5])+". Konfigurasi belum dikonfirmasi; muat ulang dashboard sebelum mencoba lagi."
+                    _program_config_save_failed=True
+                else:
+                    _program_config_save_status=f"Konfigurasi Program Push · {_active_push_month} tersimpan utuh dan sudah diverifikasi di MongoDB."
+                    st.session_state["_program_config_save_notice"]={"message":_program_config_save_status,"failed":False}
+                    st.session_state["_program_config_reopen_month"]=_active_push_month
+                    st.rerun()
             else:
                 _program_config_save_status=st.session_state.get("_settings_sync_error","Konfigurasi gagal disimpan ke MongoDB.")
                 _program_config_save_failed=True
