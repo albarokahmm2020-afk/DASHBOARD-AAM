@@ -4266,23 +4266,26 @@ if main_section=="Program Push" and "_active_push_month" in dir():
     _business_group_c = col(df,"business_group"); _business_group_all = sorted(df[_business_group_c].dropna().astype(str).unique()) if _business_group_c else []
     _year_c = col(df,"year"); _year_all = sorted(df[_year_c].dropna().astype(str).unique()) if _year_c else []
     def _sync_config_widget(widget_key, value):
-        """Refresh persisted config changes without discarding unsaved edits."""
-        source_key = f"{widget_key}__config_source"
-        if st.session_state.get(source_key) != value:
-            st.session_state[widget_key] = value
-            st.session_state[source_key] = value
+        """Refresh stored defaults only when the widget still equals its prior saved value."""
+        source_key=f"{widget_key}__config_source"
+        previous=st.session_state.get(source_key,value)
+        if widget_key not in st.session_state or st.session_state.get(widget_key)==previous:
+            st.session_state[widget_key]=value
+        st.session_state[source_key]=value
 
     def _sync_multiselect_config_widget(widget_key, value):
-        """Refresh multiselect defaults and keep its All-sentinel callback state aligned."""
+        """Refresh saved multiselect defaults without overwriting a pending user selection."""
         source_key=f"{widget_key}__config_source"
         previous_key=f"{widget_key}__previous"
         normalized=list(value)
-        if st.session_state.get(source_key)!=normalized:
-            st.session_state[widget_key]=normalized
-            st.session_state[source_key]=normalized
+        previous=list(st.session_state.get(source_key,normalized))
+        current=list(st.session_state.get(widget_key,previous))
+        if widget_key not in st.session_state or current==previous:
+            st.session_state[widget_key]=normalized.copy()
             st.session_state[previous_key]=normalized.copy()
         else:
-            st.session_state.setdefault(previous_key,normalized.copy())
+            st.session_state.setdefault(previous_key,current.copy())
+        st.session_state[source_key]=normalized.copy()
 
     def _normalize_month_widget(widget_key):
         selected_months=list(st.session_state.get(widget_key,[]))
@@ -4619,14 +4622,24 @@ div[data-testid='stElementContainer']:has(.program-config-anchor)
             })
 
         _cfg_save.update(_cfg_new)
-        _program_config_pending=(_this_month_cfg2 != _cfg_new)
+        _existing_program_config={
+            _p:{_field:_value for _field,_value in _this_month_cfg2.get(_p,{}).items() if _field in _cfg_new[_p]}
+            for _p in _cfg_new
+        }
+        _program_config_pending=(_existing_program_config != _cfg_new)
         if _program_config_pending:
             st.info("Ada perubahan konfigurasi yang belum disimpan. Tekan tombol Simpan konfigurasi untuk menyimpan seluruh pengaturan bulan ini sekaligus.")
 
         if st.button(f"💾 Simpan konfigurasi {_active_push_month}",
                      key=f"save_pbm2_{_active_push_month}", type="primary"):
-            _pbm_cfg2[_active_push_month] = _cfg_new
-            settings["program_config_by_month"] = _pbm_cfg2
+            _month_config_to_save=dict(_this_month_cfg2)
+            for _config_program,_config_values in _cfg_new.items():
+                _month_config_to_save[_config_program]={
+                    **dict(_month_config_to_save.get(_config_program,{})),
+                    **_config_values,
+                }
+            _pbm_cfg2[_active_push_month]=_month_config_to_save
+            settings["program_config_by_month"]=_pbm_cfg2
             settings.setdefault("program_config_meta_by_month",{})[_active_push_month]={
                 "format_version":1,
                 "saved_at":pd.Timestamp.now(tz="Asia/Jakarta").isoformat(),
