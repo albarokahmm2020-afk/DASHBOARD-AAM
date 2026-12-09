@@ -1328,12 +1328,16 @@ def save_settings(settings,notify=False):
         SETTINGS_PATH.write_bytes(payload)
         st.session_state[f"_settings_baseline_{ACTIVE_BRANCH_CODE}"]=copy.deepcopy(merged)
     except Exception as exc:
-        # Keep a local recovery copy, while never reporting it as synced.
-        SETTINGS_PATH.write_bytes(json.dumps(submitted,ensure_ascii=False,indent=2).encode("utf-8"))
+        # Keep the last MongoDB-confirmed file untouched; failed writes go to a recovery copy.
+        try:
+            _pending_settings_path=SETTINGS_PATH.with_name(f"{SETTINGS_PATH.stem}.pending.json")
+            _pending_settings_path.write_text(json.dumps(submitted,ensure_ascii=False,indent=2),encoding="utf-8")
+        except Exception:
+            pass
         detail=st.session_state.get("_operational_db_config_error")
         if not detail:
             detail=f"Jenis error: {type(exc).__name__}. Periksa MONGODB_URI dan akses jaringan Atlas."
-        message=f"Konfigurasi tersimpan lokal, tetapi gagal disinkronkan ke MongoDB Atlas. {detail}"
+        message=f"Konfigurasi BELUM tersimpan ke MongoDB Atlas. Salinan terakhir yang sudah terverifikasi tetap dipertahankan; perubahan tertunda disimpan di file pemulihan lokal. {detail}"
         st.session_state["_settings_sync_error"]=message
         if notify: st.session_state["_settings_sync_notice"]="error"
         return False
@@ -4305,10 +4309,17 @@ div[data-testid='stElementContainer']:has(.program-config-anchor)
     _program_config_save_status=_program_config_saved_notice.get("message") if isinstance(_program_config_saved_notice,dict) else None
     _program_config_save_failed=bool(_program_config_saved_notice.get("failed",False)) if isinstance(_program_config_saved_notice,dict) else False
     _program_config_reopen_month=st.session_state.pop("_program_config_reopen_month",None)
+    _saved_program_config_meta=settings.get("program_config_meta_by_month",{}).get(_active_push_month,{})
+    _saved_program_config_at=_saved_program_config_meta.get("saved_at")
+    if _saved_program_config_at:
+        try:
+            _saved_program_config_label=pd.to_datetime(_saved_program_config_at).strftime("%d/%m/%Y %H:%M WIB")
+            st.caption(f"Terakhir disimpan ke MongoDB: {_saved_program_config_label} · {_saved_program_config_meta.get('program_count',0)} program")
+        except Exception:
+            pass
     with st.expander(f"⚙️ Konfigurasi Program · {_active_push_month}", expanded=_program_config_reopen_month==_active_push_month):
         st.caption("Pilih bulan transaksi, tahun, metric, dan filter masing-masing program untuk perhitungan Summary.")
-        st.caption("Perubahan konfigurasi tersimpan otomatis dan akan dipulihkan saat dashboard dibuka kembali.")
-        st.caption("Konfigurasi tersimpan otomatis di MongoDB Atlas untuk cabang aktif dan dipulihkan saat dashboard dibuka kembali.")
+        st.caption("Perubahan ditampilkan sebagai belum tersimpan sampai tombol Simpan ditekan. Seluruh konfigurasi bulan ini disimpan sekaligus dan diverifikasi di MongoDB Atlas.")
         st.markdown("**Tambah Program Push untuk bulan ini**")
         with st.form(f"add_program_push_{key(_active_push_month).replace(' ','_')}",clear_on_submit=True):
             _new_program_name=st.text_input("Nama program baru",max_chars=70,placeholder="Contoh: PB PROGRAM BARU")
@@ -4608,22 +4619,19 @@ div[data-testid='stElementContainer']:has(.program-config-anchor)
             })
 
         _cfg_save.update(_cfg_new)
-        if _this_month_cfg2 != _cfg_new:
-            _pbm_cfg2[_active_push_month] = _cfg_new
-            settings["program_config_by_month"] = _pbm_cfg2
-            if save_settings(settings,notify=False):
-                _program_config_save_status=f"Konfigurasi Program Push · {_active_push_month} tersimpan dan sudah diverifikasi di MongoDB."
-                st.session_state["_program_config_save_notice"]={"message":_program_config_save_status,"failed":False}
-                st.session_state["_program_config_reopen_month"]=_active_push_month
-                st.rerun()
-            else:
-                _program_config_save_status=st.session_state.get("_settings_sync_error","Konfigurasi gagal disimpan ke MongoDB.")
-                _program_config_save_failed=True
+        _program_config_pending=(_this_month_cfg2 != _cfg_new)
+        if _program_config_pending:
+            st.info("Ada perubahan konfigurasi yang belum disimpan. Tekan tombol Simpan konfigurasi untuk menyimpan seluruh pengaturan bulan ini sekaligus.")
 
         if st.button(f"💾 Simpan konfigurasi {_active_push_month}",
                      key=f"save_pbm2_{_active_push_month}", type="primary"):
             _pbm_cfg2[_active_push_month] = _cfg_new
             settings["program_config_by_month"] = _pbm_cfg2
+            settings.setdefault("program_config_meta_by_month",{})[_active_push_month]={
+                "format_version":1,
+                "saved_at":pd.Timestamp.now(tz="Asia/Jakarta").isoformat(),
+                "program_count":len(_cfg_new),
+            }
             # Update session_state filter langsung; names remain scoped to this month's config.
             for _prog in PROGRAMS:
                 _pkey2 = key(_prog).replace(" ","_")
