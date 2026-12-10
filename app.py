@@ -4473,13 +4473,9 @@ div[data-testid='stElementContainer']:has(.program-config-anchor)
             _saved_allocation=_prog_cfg2(_p,"target_allocation_basis",_allocation_options[0])
             if _saved_allocation not in _allocation_options: _saved_allocation=_allocation_options[0]
             _saved_title_overrides=_prog_cfg2(_p,"title_target_overrides",{})
-            if (_saved_allocation in {"Average 2026 (YTD)","Average 3 bulan terakhir"}
-                    and isinstance(_saved_title_overrides,dict) and _saved_title_overrides):
-                # Before manual title edits switched the allocation basis,
-                # saved per-title targets could coexist with an automatic
-                # basis and a stale program total. Preserve those explicit
-                # saved targets and migrate the config to Manual on this run.
-                _saved_allocation="Manual / upload per Sales Person Title"
+            # Keep the chosen allocation basis authoritative. Existing manual
+            # title overrides are retained for later use, but are ignored while
+            # either automatic history basis is selected.
             _sync_config_widget(_allocation_key,_saved_allocation)
             _target_basis=st.selectbox("Basis target per Sales Person Title",_allocation_options,
                                        index=_allocation_options.index(_saved_allocation),key=_allocation_key)
@@ -4504,7 +4500,7 @@ div[data-testid='stElementContainer']:has(.program-config-anchor)
             _target_total=st.number_input("Target total program",min_value=0.0,value=max(0.0,_saved_auto_total),
                                           step=100000.0 if _nmetric=="Total Sales" else 1.0,format="%.0f",
                                           key=_auto_total_key,
-                                          help="Target total ini menjadi sumber total Program Push. Pada basis manual, target per title disesuaikan proporsional; Edit Target per Sales Person Title akan memperbarui total ini.")
+                                          help="Pada basis Average 2026 atau Average 3 bulan, target total ini langsung dialokasikan ke setiap Sales Person Title sesuai bobot histori. Edit Target per Sales Person Title menyimpan target hasil edit dan memperbarui target total program.")
             st.caption("Average 2026 dihitung dari rata-rata per bulan sebelum bulan target; Average 3 bulan terakhir memakai tiga bulan penuh sebelumnya.")
             _config_week_count=calendar_weeks_in_period(calendar_path,_nyear,_ncalc_month) if _nyear!="All" else 0
             _weekly_week_key=f"pbm2_weekly_week_{_active_push_month}_{key(_p).replace(' ','_')}"
@@ -4916,8 +4912,13 @@ def _program_title_target_overrides(program,selected):
 def target_for(scoped,program,selected,title=None,require_explicit=()):
     params={**selected,"program":program}
     if title is not None: params["salesperson"]=str(title)
-    overrides={} if selected.get("_skip_title_target_overrides") else _program_title_target_overrides(program,selected)
     allocation_basis=selected.get("target_allocation_basis","Manual / upload per Sales Person Title")
+    overrides=(
+        _program_title_target_overrides(program,selected)
+        if allocation_basis=="Manual / upload per Sales Person Title"
+        and not selected.get("_skip_title_target_overrides")
+        else {}
+    )
     try: configured_total=float(selected.get("target_total",0) or 0)
     except (TypeError,ValueError): configured_total=0.0
     if (title is None and allocation_basis=="Manual / upload per Sales Person Title"
@@ -5045,7 +5046,12 @@ def title_performance(scoped,program,selected):
                              "A/T (%)":actual/tgt*100 if actual is not None and tgt else None,
                              "Deviation":actual-tgt if actual is not None else None})
                 seen.add(key(title))
-    for title in _program_title_target_overrides(program,selected):
+    _title_overrides_for_rows=(
+        _program_title_target_overrides(program,selected)
+        if allocation_basis=="Manual / upload per Sales Person Title"
+        else {}
+    )
+    for title in _title_overrides_for_rows:
         if key(title) in seen:
             continue
         actual=0
