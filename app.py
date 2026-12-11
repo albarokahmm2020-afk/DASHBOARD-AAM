@@ -1414,11 +1414,47 @@ def month_label(value):
         return MONTHS.get(n,str(value))
     except (ValueError,TypeError):
         return str(value).strip()
+def numeric_sales_values(values):
+    """Parse numeric sales values, including Indonesian thousands separators in text."""
+    numeric=pd.to_numeric(values,errors="coerce")
+    missing=numeric.isna()
+    if not missing.any():
+        return numeric.fillna(0)
+    def parse_sales_value(value):
+        if pd.isna(value):
+            return 0.0
+        raw=str(value).strip().replace("Rp","").replace("rp","").replace(" ","")
+        if not raw:
+            return 0.0
+        negative=raw.startswith("(") and raw.endswith(")")
+        raw=raw.strip("()")
+        # When both separators occur, the last separator is the decimal mark.
+        if "," in raw and "." in raw:
+            if raw.rfind(",")>raw.rfind("."):
+                raw=raw.replace(".","").replace(",",".")
+            else:
+                raw=raw.replace(",","")
+        elif "," in raw or "." in raw:
+            sep="," if "," in raw else "."
+            parts=raw.split(sep)
+            if len(parts)>2 or (len(parts)==2 and len(parts[1])==3 and len(parts[0])<=3):
+                raw="".join(parts)
+            else:
+                raw=raw.replace(sep,".")
+        try:
+            amount=float(raw)
+            return -amount if negative else amount
+        except (TypeError,ValueError):
+            return 0.0
+    parsed=values.loc[missing].map(parse_sales_value)
+    numeric.loc[missing]=parsed
+    return numeric.fillna(0)
+
 def positive_sales_rows(df):
     sales_col=col(df,"sales")
     if not sales_col:
         return None
-    positive_mask=pd.to_numeric(df[sales_col],errors="coerce").fillna(0)>0
+    positive_mask=numeric_sales_values(df[sales_col])>0
     return df.loc[positive_mask]
 
 def metric_actual(df, metric):
@@ -1428,7 +1464,7 @@ def metric_actual(df, metric):
             return None
         # Total Sales includes every transaction in the selected scope;
         # unlike RB it is not restricted to positive-value rows.
-        return float(pd.to_numeric(df[sales_col],errors="coerce").fillna(0).sum())
+        return float(numeric_sales_values(df[sales_col]).sum())
     eligible=positive_sales_rows(df)
     if eligible is None:
         return None
