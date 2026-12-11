@@ -6559,7 +6559,7 @@ elif main_section=="Report":
         dot_daily_sales_actual=0.0
         dot_monthly_target=0.0
         if _dot_date_col:
-            _dot_dates=pd.to_datetime(df[_dot_date_col],errors="coerce")
+            _dot_dates=transaction_dates(df,_dot_date_col)
             _dot_month_mask=_dot_dates.dt.year.eq(report_date.year)&_dot_dates.dt.month.eq(report_date.month)
             _dot_day_mask=_dot_month_mask&_dot_dates.dt.date.eq(report_date)
             if _dot_bg_col and daily_business_group!="Semua Bisnis Group":
@@ -6567,9 +6567,9 @@ elif main_section=="Report":
                 _dot_month_mask &= _dot_bg_match
                 _dot_day_mask &= _dot_bg_match
             if _dot_sales_col:
-                dot_daily_sales_actual=float(pd.to_numeric(df.loc[_dot_day_mask,_dot_sales_col],errors="coerce").fillna(0).sum())
+                dot_daily_sales_actual=float(numeric_sales_values(df.loc[_dot_day_mask,_dot_sales_col]).sum())
             if _dot_target_col:
-                dot_monthly_target=float(pd.to_numeric(df.loc[_dot_month_mask,_dot_target_col],errors="coerce").fillna(0).sum())
+                dot_monthly_target=float(numeric_sales_values(df.loc[_dot_month_mask,_dot_target_col]).sum())
         dot_target=dot_monthly_target*0.05
         dot_actual=dot_daily_sales_actual
         _dot_cols=3
