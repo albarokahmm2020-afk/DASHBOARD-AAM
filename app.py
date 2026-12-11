@@ -3830,7 +3830,7 @@ if _data_source_mode=="Google Drive · spreadsheet bulanan":
             f"{Path(str(_item.get('name',''))).stem.rsplit('_',2)[-2]}-{Path(str(_item.get('name',''))).stem.rsplit('_',1)[-1]}"
             for _item in _monthly_files
         )
-        st.caption("Periode database yang terdeteksi: "+", ".join(_monthly_periods))
+        # Daftar periode tetap digunakan internal; tidak ditampilkan pada dashboard.
         _monthly_dir=APP_DIR/".remote_database"/"monthly"/ACTIVE_BRANCH_CODE
         _monthly_paths,_monthly_signature=_download_drive_monthly_files(_monthly_files,_monthly_dir,_gcp_account)
         if not _monthly_paths:
