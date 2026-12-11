@@ -2432,11 +2432,17 @@ def filter_options(df,kind):
     # the 963k-row workbook each time.
     is_base_frame=df is globals().get("df")
     option_cache=st.session_state.setdefault("_base_filter_option_cache",{}) if is_base_frame else None
-    option_key=(id(df),kind)
+    _database_signature=globals().get("_database_filter_signature",id(df))
+    option_key=(_database_signature,kind)
     if option_cache is not None and option_key in option_cache:
         return list(option_cache[option_key])
     vals=[str(value) for value in df[c].dropna().unique().tolist()]
-    if kind=="month": vals=[month_label(v) for v in vals]
+    if kind=="month":
+        vals=[month_label(v) for v in vals]
+        _date_col=col(df,"date")
+        if _date_col:
+            _date_months=pd.to_datetime(df[_date_col],errors="coerce").dropna().dt.month.unique()
+            vals.extend(MONTHS[int(_month)] for _month in _date_months if 1<=int(_month)<=12)
     result=sorted(set(vals))
     if option_cache is not None:
         option_cache[option_key]=result
@@ -3477,7 +3483,7 @@ def read_normalized_monthly_branch(branch_code, paths, signature):
             raise ValueError(f"Bulan pada nama file tidak valid: {path.name}")
         normalized_path=cache_dir/f"{path.stem}.parquet"
         marker_path=cache_dir/f"{path.stem}.json"
-        file_version=f"{path.stat().st_mtime_ns}:{path.stat().st_size}:period-filter-v1"
+        file_version=f"{path.stat().st_mtime_ns}:{path.stat().st_size}:period-filter-v2"
         piece=None
         if normalized_path.exists() and marker_path.exists():
             try:
@@ -3500,6 +3506,10 @@ def read_normalized_monthly_branch(branch_code, paths, signature):
                 row_year=row_year.fillna(row_dates.dt.year)
                 row_month=row_month.fillna(row_dates.dt.month)
             piece=piece.loc[row_year.eq(expected_year)&row_month.eq(expected_month)].copy()
+            # The monthly XLSX filename is authoritative for filter dimensions;
+            # fill/normalize Year and Month even when those source cells are blank.
+            piece[year_col]=pd.Series(expected_year,index=piece.index,dtype="int64")
+            piece[month_col]=pd.Series(expected_month,index=piece.index,dtype="int64")
             for name in piece.columns:
                 if not pd.api.types.is_numeric_dtype(piece[name].dtype):
                     piece[name]=piece[name].astype("category")
@@ -3808,17 +3818,25 @@ def load_program_targets():
 if st.session_state.pop("_force_drive_metadata_refresh",False):
     _google_drive_metadata.clear()
     _google_drive_monthly_files.clear()
+    read_normalized_monthly_branch.clear()
+    st.session_state.pop("_base_filter_option_cache",None)
 
 if _data_source_mode=="Google Drive · spreadsheet bulanan":
     df=None
     try:
         _account_fingerprint=hashlib.sha256(json.dumps(dict(_gcp_account),sort_keys=True).encode("utf-8")).hexdigest()
         _monthly_files=_google_drive_monthly_files(_drive_database_folder_id,ACTIVE_BRANCH_CODE,_account_fingerprint)
+        _monthly_periods=sorted(
+            f"{Path(str(_item.get('name',''))).stem.rsplit('_',2)[-2]}-{Path(str(_item.get('name',''))).stem.rsplit('_',1)[-1]}"
+            for _item in _monthly_files
+        )
+        st.caption("Periode database yang terdeteksi: "+", ".join(_monthly_periods))
         _monthly_dir=APP_DIR/".remote_database"/"monthly"/ACTIVE_BRANCH_CODE
         _monthly_paths,_monthly_signature=_download_drive_monthly_files(_monthly_files,_monthly_dir,_gcp_account)
         if not _monthly_paths:
             raise FileNotFoundError(f"Belum ada spreadsheet bulanan untuk cabang {ACTIVE_BRANCH_CODE} di Google Drive.")
         else:
+            _database_filter_signature=(ACTIVE_BRANCH_CODE,_monthly_signature,"monthly-normalized-v2")
             df=read_normalized_monthly_branch(ACTIVE_BRANCH_CODE,tuple(_monthly_paths),_monthly_signature)
             if df.empty:
                 raise FileNotFoundError(f"Folder bulanan {ACTIVE_BRANCH_CODE} belum berisi transaksi.")
