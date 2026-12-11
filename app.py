@@ -7449,8 +7449,10 @@ elif main_section=="Performance Sales":
         perf=perf[perf["_perf_year"].notna() & perf["_perf_month"].between(1,12)].copy()
         perf["_perf_year"]=perf["_perf_year"].astype(int)
         perf["_perf_month"]=perf["_perf_month"].astype(int)
-        perf["_perf_sales"]=pd.to_numeric(perf[sales_col],errors="coerce").fillna(0)
-        perf["_perf_target"]=pd.to_numeric(perf[target_value_col],errors="coerce").fillna(0)
+        # Sales and target exports may contain Indonesian thousands separators (e.g. "9,122,400").
+        # Parse them with the shared currency parser so monthly and YTD totals use the full values.
+        perf["_perf_sales"]=numeric_sales_values(perf[sales_col])
+        perf["_perf_target"]=numeric_sales_values(perf[target_value_col])
         bg_options=sorted(perf[bg_col].dropna().astype(str).unique().tolist())
         years=sorted(perf["_perf_year"].dropna().astype(int).unique().tolist())
         default_year=max(years) if years else 2026
