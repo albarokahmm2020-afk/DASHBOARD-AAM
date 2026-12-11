@@ -7373,10 +7373,25 @@ elif main_section=="Performance Sales":
         st.error("Kolom database belum lengkap untuk Performance Sales: "+", ".join(missing))
     else:
         perf=df.copy()
-        perf[date_col]=pd.to_datetime(perf[date_col],errors="coerce")
-        perf=perf[perf[date_col].notna()].copy()
-        perf["_perf_year"]=perf[date_col].dt.year
-        perf["_perf_month"]=perf[date_col].dt.month
+        # Monthly exports provide explicit Year/Month fields. Prefer these
+        # values because Full Date can be text or formatted for another locale.
+        perf[date_col]=pd.to_datetime(perf[date_col],errors="coerce",dayfirst=True)
+        _period_year_col=col(perf,"year")
+        _period_month_col=col(perf,"month")
+        _date_year=perf[date_col].dt.year
+        _date_month=perf[date_col].dt.month
+        _year_values=(pd.to_numeric(perf[_period_year_col],errors="coerce")
+                      if _period_year_col else pd.Series(float("nan"),index=perf.index))
+        _month_raw=(perf[_period_month_col].astype("string").str.strip().str.casefold()
+                    if _period_month_col else pd.Series(pd.NA,index=perf.index,dtype="string"))
+        _month_names={name.casefold():number for number,name in MONTHS.items()}
+        _month_values=pd.to_numeric(_month_raw,errors="coerce")
+        _month_values=_month_values.fillna(_month_raw.map(_month_names))
+        perf["_perf_year"]=_year_values.fillna(_date_year)
+        perf["_perf_month"]=_month_values.fillna(_date_month)
+        perf=perf[perf["_perf_year"].notna() & perf["_perf_month"].between(1,12)].copy()
+        perf["_perf_year"]=perf["_perf_year"].astype(int)
+        perf["_perf_month"]=perf["_perf_month"].astype(int)
         perf["_perf_sales"]=pd.to_numeric(perf[sales_col],errors="coerce").fillna(0)
         perf["_perf_target"]=pd.to_numeric(perf[target_value_col],errors="coerce").fillna(0)
         bg_options=sorted(perf[bg_col].dropna().astype(str).unique().tolist())
