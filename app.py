@@ -5224,15 +5224,11 @@ def weekly_program_performance(scoped,metric,selected,calendar_path):
             year_label=str((selected.get("year") or [""])[0])
             return {},0,week_count,f"Week {week_number}"+(f" · {year_label}" if year_label else "")
     else:
-        # When an explicit date range is configured, it is the source of truth
-        # for actual rows. The selected Week remains the label/target context;
-        # intersecting it with the calendar week code can incorrectly zero the
-        # actual when the configured range intentionally spans calendar labels.
-        period=period[period["_date"].between(requested_start,requested_end)]
-        if period.empty:
-            week_year=int(selected.get("year",[pd.Timestamp.now().year])[0] or pd.Timestamp.now().year)
-            return {},0,week_count,f"Week {week_number} · {week_year}"
-    week_year=int(period.iloc[0]["_year"])
+        # An explicitly selected date range is authoritative for weekly actuals.
+        # Do not require calendar rows for the selected dates: some calendars
+        # omit dates or label them differently from the user's chosen range.
+        pass
+    week_year=int(requested_start.year if requested_start is not None and requested_end is not None else period.iloc[0]["_year"])
     week_key=(week_year,week_number)
     week_label=f"Week {week_number} · {week_year}"
 
