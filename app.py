@@ -6489,11 +6489,11 @@ elif main_section=="Report":
             if not (_salesperson_col and _sales_col and _transaction_date_col):
                 return {},False
             _work=df.copy()
-            _dates=pd.to_datetime(_work[_transaction_date_col],errors="coerce")
+            _dates=transaction_dates(_work,_transaction_date_col)
             _mask=_dates.dt.date.ge(period_start)&_dates.dt.date.le(period_end)
             if _daily_bg_col and daily_business_group!="Semua Bisnis Group":
                 _mask &= _work[_daily_bg_col].astype(str).str.strip().eq(daily_business_group)
-            _amounts=pd.to_numeric(_work[_sales_col],errors="coerce").fillna(0)
+            _amounts=numeric_sales_values(_work[_sales_col])
             _work=_work.loc[_mask & _amounts.gt(0)].copy()
             if _work.empty: return {},True
             _work["_report_position_key"]=_work[_salesperson_col].astype("string").str.strip().str.casefold()
