@@ -5179,7 +5179,8 @@ def transaction_dates(frame,date_column):
         serial=pd.to_numeric(raw,errors="coerce")
         excel_mask=serial.between(20000,100000)
         if excel_mask.any():
-            parsed.loc[excel_mask]=pd.to_datetime(serial.loc[excel_mask],unit="D",origin="1899-12-30",errors="coerce")
+            excel_dates=pd.to_datetime(serial.where(excel_mask),unit="D",origin="1899-12-30",errors="coerce")
+            parsed=parsed.where(~excel_mask,excel_dates)
     year_col=col(frame,"year")
     month_col=col(frame,"month")
     if year_col and month_col:
@@ -5191,8 +5192,8 @@ def transaction_dates(frame,date_column):
         alternative=pd.to_datetime(raw,errors="coerce",dayfirst=False)
         dayfirst_matches=parsed.dt.year.eq(years)&parsed.dt.month.eq(month_values)
         alternative_matches=alternative.dt.year.eq(years)&alternative.dt.month.eq(month_values)
-        use_alternative=~dayfirst_matches&alternative_matches
-        parsed.loc[use_alternative]=alternative.loc[use_alternative]
+        use_alternative=(~dayfirst_matches&alternative_matches).fillna(False)
+        parsed=parsed.where(~use_alternative,alternative)
     return parsed.dt.normalize()
 
 def weekly_program_performance(scoped,metric,selected,calendar_path):
