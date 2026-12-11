@@ -5171,6 +5171,30 @@ def append_daily_additions(scoped,by_title,metric):
         by_title[label]=by_title["Sales Person Title"].map(lambda title: increments.get((date,str(title)),0)).fillna(0)
     return by_title
 
+def transaction_dates(frame,date_column):
+    """Parse transaction dates and resolve ambiguous text dates using Year/Month."""
+    raw=frame[date_column]
+    parsed=pd.to_datetime(raw,errors="coerce",dayfirst=True)
+    if pd.api.types.is_numeric_dtype(raw.dtype):
+        serial=pd.to_numeric(raw,errors="coerce")
+        excel_mask=serial.between(20000,100000)
+        if excel_mask.any():
+            parsed.loc[excel_mask]=pd.to_datetime(serial.loc[excel_mask],unit="D",origin="1899-12-30",errors="coerce")
+    year_col=col(frame,"year")
+    month_col=col(frame,"month")
+    if year_col and month_col:
+        years=pd.to_numeric(frame[year_col],errors="coerce")
+        month_values=pd.to_numeric(frame[month_col],errors="coerce")
+        if month_values.isna().any():
+            month_lookup={key(label):number for number,label in MONTHS.items()}
+            month_values=month_values.fillna(frame[month_col].astype("string").str.strip().str.lower().map(month_lookup))
+        alternative=pd.to_datetime(raw,errors="coerce",dayfirst=False)
+        dayfirst_matches=parsed.dt.year.eq(years)&parsed.dt.month.eq(month_values)
+        alternative_matches=alternative.dt.year.eq(years)&alternative.dt.month.eq(month_values)
+        use_alternative=~dayfirst_matches&alternative_matches
+        parsed.loc[use_alternative]=alternative.loc[use_alternative]
+    return parsed.dt.normalize()
+
 def weekly_program_performance(scoped,metric,selected,calendar_path):
     """Return title/program actuals for the current company week and weeks in scope."""
     calendar=read_file(calendar_path) if calendar_path and Path(calendar_path).exists() else None
@@ -5237,7 +5261,7 @@ def weekly_program_performance(scoped,metric,selected,calendar_path):
     if work is None:
         return {},None,week_count,week_label
     work=work.copy()
-    work["_scope_date"]=pd.to_datetime(work[data_date_col],errors="coerce").dt.normalize()
+    work["_scope_date"]=transaction_dates(work,data_date_col)
     work["_week_key"]=work["_scope_date"].map(date_to_week)
     if requested_start is not None and requested_end is not None:
         weekly=work[work["_scope_date"].between(requested_start,requested_end)].copy()
