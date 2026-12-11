@@ -6588,7 +6588,7 @@ elif main_section=="Report":
         sales_chw_actual=0.0; sales_chw_target=0.0
         if _report_sales_col and _report_date_col:
             _report_sales_data=df
-            _report_dates=pd.to_datetime(_report_sales_data[_report_date_col],errors="coerce")
+            _report_dates=transaction_dates(_report_sales_data,_report_date_col)
             _report_period_mask=(_report_dates.dt.year.eq(report_date.year)&_report_dates.dt.month.eq(report_date.month)&_report_dates.dt.date.le(report_date))
             if daily_business_group!="Semua Bisnis Group" and _report_bg_col:
                 _report_period_mask &= _report_sales_data[_report_bg_col].astype(str).str.strip().eq(daily_business_group)
@@ -6601,11 +6601,11 @@ elif main_section=="Report":
                 _report_non_chw=_report_sales_scope
                 _report_chw=_report_sales_scope.iloc[0:0]
                 st.warning("Kolom Principal ID tidak ditemukan; SALES CHW tidak dapat dihitung dan semua penjualan masuk SALES NON CHW.")
-            sales_non_chw_actual=float(pd.to_numeric(_report_non_chw[_report_sales_col],errors="coerce").fillna(0).sum())
-            sales_chw_actual=float(pd.to_numeric(_report_chw[_report_sales_col],errors="coerce").fillna(0).sum())
+            sales_non_chw_actual=float(numeric_sales_values(_report_non_chw[_report_sales_col]).sum())
+            sales_chw_actual=float(numeric_sales_values(_report_chw[_report_sales_col]).sum())
             if _report_target_value_col:
-                sales_non_chw_target=float(pd.to_numeric(_report_non_chw[_report_target_value_col],errors="coerce").fillna(0).sum())
-                sales_chw_target=float(pd.to_numeric(_report_chw[_report_target_value_col],errors="coerce").fillna(0).sum())
+                sales_non_chw_target=float(numeric_sales_values(_report_non_chw[_report_target_value_col]).sum())
+                sales_chw_target=float(numeric_sales_values(_report_chw[_report_target_value_col]).sum())
         sales_non_chw_achievement=sales_non_chw_actual/sales_non_chw_target*100 if sales_non_chw_target else None
         sales_chw_achievement=sales_chw_actual/sales_chw_target*100 if sales_chw_target else None
         sales_kum_cols=st.columns(2)
