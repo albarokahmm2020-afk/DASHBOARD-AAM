@@ -5095,8 +5095,7 @@ def title_performance(scoped,program,selected):
     if title_col:
         for raw_title,grp in scoped.groupby(title_col,dropna=False):
             title=str(raw_title).strip()
-            title_selected={**selected,"salesperson":[title]}
-            actual=metric_actual(grp,selected["metric"],title_selected)
+            actual=metric_actual(grp,selected["metric"],selected)
             tgt,_=target_for(grp,program,selected,title)
             rows.append({"Sales Person Title":title,"Actual":actual,"Target":tgt,
                          "A/T (%)":actual/tgt*100 if actual is not None and tgt else None,
@@ -5114,8 +5113,7 @@ def title_performance(scoped,program,selected):
                     continue
                 title_scoped=(scoped[scoped[title_col].astype(str).str.strip().str.casefold()==title.casefold()]
                               if title_col else scoped.iloc[0:0])
-                title_selected={**selected,"salesperson":[title]}
-                actual=metric_actual(title_scoped,selected["metric"],title_selected)
+                actual=metric_actual(title_scoped,selected["metric"],selected)
                 if actual is None: actual=0
                 tgt,_=target_for(title_scoped,program,selected,title)
                 rows.append({"Sales Person Title":title,"Actual":actual,"Target":tgt,
@@ -5143,8 +5141,7 @@ def title_performance(scoped,program,selected):
                 if key(title) not in allocated or key(title) in seen:
                     continue
                 title_scoped=scoped[scoped[title_col].astype(str).str.strip().str.casefold()==title.casefold()]
-                title_selected={**selected,"salesperson":[title]}
-                actual=metric_actual(title_scoped,selected["metric"],title_selected)
+                actual=metric_actual(title_scoped,selected["metric"],selected)
                 if actual is None: actual=0
                 tgt,_=target_for(title_scoped,program,selected,title)
                 rows.append({"Sales Person Title":title,"Actual":actual,"Target":tgt,
