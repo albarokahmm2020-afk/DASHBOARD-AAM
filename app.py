@@ -1457,7 +1457,42 @@ def positive_sales_rows(df):
     positive_mask=numeric_sales_values(df[sales_col])>0
     return df.loc[positive_mask]
 
-def metric_actual(df, metric):
+NOO_METRIC = "NOO (New Order Outlet)"
+
+def _metric_customer_set(frame):
+    """Distinct outlet keys with positive gross sales in a scoped frame."""
+    eligible=positive_sales_rows(frame)
+    if eligible is None:
+        return None
+    customer_col=col(eligible,"customer")
+    if not customer_col:
+        return None
+    customers=eligible[customer_col].astype("string").str.strip().str.casefold()
+    customers=customers[customers.notna() & customers.ne("")]
+    return set(customers.unique())
+
+def _previous_month_scope(selected):
+    """Return same program filters for the calendar month before its target month."""
+    previous=dict(selected)
+    year_value=selected.get("year",[])
+    month_value=selected.get("month",[])
+    if isinstance(year_value,(list,tuple,set)):
+        year_value=next(iter(year_value),None) if len(year_value)==1 else None
+    if isinstance(month_value,(list,tuple,set)):
+        month_value=next(iter(month_value),None) if len(month_value)==1 else None
+    try:
+        year_num=int(float(str(year_value)))
+        month_num=next((n for n,name in MONTHS.items() if key(name)==key(month_value)),None)
+        if month_num is None:
+            month_num=int(float(str(month_value)))
+        previous_period=pd.Period(year=year_num,month=month_num,freq="M")-1
+    except (TypeError,ValueError,OverflowError):
+        return None
+    previous["year"]=[str(previous_period.year)]
+    previous["month"]=[MONTHS[previous_period.month]]
+    return previous
+
+def metric_actual(df, metric, selected=None):
     if metric=="Total Sales":
         sales_col=col(df,"sales")
         if not sales_col:
@@ -1465,6 +1500,17 @@ def metric_actual(df, metric):
         # Total Sales includes every transaction in the selected scope;
         # unlike RB it is not restricted to positive-value rows.
         return float(numeric_sales_values(df[sales_col]).sum())
+    if metric==NOO_METRIC:
+        if selected is None:
+            return None
+        prior_scope=_previous_month_scope(selected)
+        current_customers=_metric_customer_set(df)
+        if prior_scope is None or current_customers is None:
+            return None
+        prior_customers=_metric_customer_set(filtered_data(prior_scope))
+        if prior_customers is None:
+            return None
+        return int(len(current_customers-prior_customers))
     eligible=positive_sales_rows(df)
     if eligible is None:
         return None
@@ -4294,10 +4340,11 @@ def target_preview_for_config(program,params,metric):
     return 0.0
 
 # ── Expander konfigurasi program per bulan (butuh df, disisipkan setelah df dimuat) ──
-_metric_options = ["Total Relasi Beli Transaksi", "Total Sales"]
+_metric_options = ["Total Relasi Beli Transaksi", "Total Sales", NOO_METRIC]
 _metric_labels = {
     "Total Relasi Beli Transaksi": "RB (Relasi yang transaksi > 0)",
     "Total Sales": "SALES (total seluruh transaksi)",
+    NOO_METRIC: "NOO (Outlet transaksi bulan ini, tidak transaksi bulan lalu)",
 }
 if main_section=="Program Push" and "_active_push_month" in dir():
     _tab_months_cfg = list(MONTHS.values())
@@ -4739,7 +4786,7 @@ def get_program_filter(program, kind):
     pkey=key(program).replace(" ","_")
     widget_key=f"filter_{kind}_{pkey}"
     is_metric=kind=="metric"
-    allowed=["Total Relasi Beli Transaksi","Total Sales"] if is_metric else filter_options(df,kind)
+    allowed=["Total Relasi Beli Transaksi","Total Sales",NOO_METRIC] if is_metric else filter_options(df,kind)
     if widget_key not in st.session_state:
         default=PROGRAM_FILTER_DEFAULTS.get(program,{}).get(kind,"Total Relasi Beli Transaksi" if is_metric else "All")
         saved=settings.get("filters",{}).get(program,{}).get(kind,default)
@@ -4764,7 +4811,8 @@ def render_program_filters(program):
     with st.columns([1,2,2])[0]:
         metric_key=f"filter_metric_{pkey}"
         get_program_filter(program,"metric")
-        metric=st.selectbox("Metric",["Total Relasi Beli Transaksi","Total Sales"],key=metric_key)
+        metric=st.selectbox("Metric",["Total Relasi Beli Transaksi","Total Sales",NOO_METRIC],
+                            format_func=lambda value:_metric_labels.get(value,value),key=metric_key)
     selected=dict(rows); selected["metric"]=metric
     _active_month=list(MONTHS.values())[min(max(int(st.session_state.get("push_month_tab_idx",pd.Timestamp.now().month-1)),0),11)]
     _program_config=settings.get("program_config_by_month",{}).get(_active_month,{}).get(program,{})
@@ -4826,7 +4874,7 @@ def filtered_data(selected):
     # scoped frames; copying the entire workbook here made each program scan
     # duplicate the full (often >100 MB) transaction database.
     scoped=df
-    for kind in ["year","month","principal_name","principal","channel_group","business_group","product_code","product"]:
+    for kind in ["year","month","salesperson","principal_name","principal","channel_group","business_group","product_code","product"]:
         c=col(scoped,kind); value=selected.get(kind,[])
         constrained = not (value is None or value == "All" or value == [] or value == "")
         # A missing configured dimension must never silently broaden a program
@@ -5034,7 +5082,7 @@ def target_for(scoped,program,selected,title=None,require_explicit=()):
 
 def calculate_program_kpi(program,selected):
     scoped=filtered_data(selected)
-    actual=metric_actual(scoped,selected["metric"])
+    actual=metric_actual(scoped,selected["metric"],selected)
     tgt,source=target_for(scoped,program,selected)
     achievement=actual/tgt*100 if actual is not None and tgt else None
     deviation=actual-tgt if actual is not None else None
@@ -5047,7 +5095,8 @@ def title_performance(scoped,program,selected):
     if title_col:
         for raw_title,grp in scoped.groupby(title_col,dropna=False):
             title=str(raw_title).strip()
-            actual=metric_actual(grp,selected["metric"])
+            title_selected={**selected,"salesperson":[title]}
+            actual=metric_actual(grp,selected["metric"],title_selected)
             tgt,_=target_for(grp,program,selected,title)
             rows.append({"Sales Person Title":title,"Actual":actual,"Target":tgt,
                          "A/T (%)":actual/tgt*100 if actual is not None and tgt else None,
@@ -5065,7 +5114,8 @@ def title_performance(scoped,program,selected):
                     continue
                 title_scoped=(scoped[scoped[title_col].astype(str).str.strip().str.casefold()==title.casefold()]
                               if title_col else scoped.iloc[0:0])
-                actual=metric_actual(title_scoped,selected["metric"])
+                title_selected={**selected,"salesperson":[title]}
+                actual=metric_actual(title_scoped,selected["metric"],title_selected)
                 if actual is None: actual=0
                 tgt,_=target_for(title_scoped,program,selected,title)
                 rows.append({"Sales Person Title":title,"Actual":actual,"Target":tgt,
@@ -5093,7 +5143,8 @@ def title_performance(scoped,program,selected):
                 if key(title) not in allocated or key(title) in seen:
                     continue
                 title_scoped=scoped[scoped[title_col].astype(str).str.strip().str.casefold()==title.casefold()]
-                actual=metric_actual(title_scoped,selected["metric"])
+                title_selected={**selected,"salesperson":[title]}
+                actual=metric_actual(title_scoped,selected["metric"],title_selected)
                 if actual is None: actual=0
                 tgt,_=target_for(title_scoped,program,selected,title)
                 rows.append({"Sales Person Title":title,"Actual":actual,"Target":tgt,
@@ -5278,11 +5329,11 @@ def weekly_program_performance(scoped,metric,selected,calendar_path):
             if metric=="Total Sales" and sales_col:
                 value=float(pd.to_numeric(group[sales_col],errors="coerce").fillna(0).sum())
             elif customer_col:
-                value=metric_actual(group,metric)
+                value=metric_actual(group,metric,selected)
             else:
                 value=int(len(group))
             by_title[title_key]=value
-    weekly_total=metric_actual(weekly,metric)
+    weekly_total=metric_actual(weekly,metric,selected)
     return by_title,weekly_total,week_count,week_label
 
 def style_performance_table(table,compact=False,light=False,fit_width=False):
@@ -5395,7 +5446,7 @@ def channel_group_performance(scoped,program,selected):
     rows=[]
     for group,grp in scoped.groupby(channel_col,dropna=False):
         label=str(group).strip() if pd.notna(group) and str(group).strip() else "(kosong)"
-        actual=metric_actual(grp,selected["metric"])
+        actual=metric_actual(grp,selected["metric"],{**selected,"channel_group":[label]})
         group_filter=selected.copy()
         group_filter["channel_group"]=[label] if label!="(kosong)" else []
         explicit=("channel_group",) if label!="(kosong)" else ()
