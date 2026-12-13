@@ -1471,8 +1471,8 @@ def _metric_customer_set(frame):
     customers=customers[customers.notna() & customers.ne("")]
     return set(customers.unique())
 
-def _previous_month_scope(selected):
-    """Return same program filters for the calendar month before its target month."""
+def _prior_year_scope(selected):
+    """Return same program filters for all months before target month in its year."""
     previous=dict(selected)
     year_value=selected.get("year",[])
     month_value=selected.get("month",[])
@@ -1485,11 +1485,10 @@ def _previous_month_scope(selected):
         month_num=next((n for n,name in MONTHS.items() if key(name)==key(month_value)),None)
         if month_num is None:
             month_num=int(float(str(month_value)))
-        previous_period=pd.Period(year=year_num,month=month_num,freq="M")-1
     except (TypeError,ValueError,OverflowError):
         return None
-    previous["year"]=[str(previous_period.year)]
-    previous["month"]=[MONTHS[previous_period.month]]
+    previous["year"]=[str(year_num)]
+    previous["month"]=[MONTHS[n] for n in range(1,month_num)]
     return previous
 
 def metric_actual(df, metric, selected=None):
@@ -1503,11 +1502,13 @@ def metric_actual(df, metric, selected=None):
     if metric==NOO_METRIC:
         if selected is None:
             return None
-        prior_scope=_previous_month_scope(selected)
+        prior_scope=_prior_year_scope(selected)
         current_customers=_metric_customer_set(df)
         if prior_scope is None or current_customers is None:
             return None
-        prior_customers=_metric_customer_set(filtered_data(prior_scope))
+        prior_months=prior_scope.get("month",[])
+        prior_customers=(_metric_customer_set(filtered_data(prior_scope))
+                         if prior_months else set())
         if prior_customers is None:
             return None
         return int(len(current_customers-prior_customers))
@@ -4344,7 +4345,7 @@ _metric_options = ["Total Relasi Beli Transaksi", "Total Sales", NOO_METRIC]
 _metric_labels = {
     "Total Relasi Beli Transaksi": "RB (Relasi yang transaksi > 0)",
     "Total Sales": "SALES (total seluruh transaksi)",
-    NOO_METRIC: "NOO (Outlet transaksi bulan ini, tidak transaksi bulan lalu)",
+    NOO_METRIC: "NOO (Outlet baru di tahun terpilih sampai bulan ini)",
 }
 if main_section=="Program Push" and "_active_push_month" in dir():
     _tab_months_cfg = list(MONTHS.values())
