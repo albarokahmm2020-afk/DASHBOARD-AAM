@@ -5245,6 +5245,31 @@ def transaction_dates(frame,date_column):
         parsed=parsed.where(~use_alternative,alternative)
     return parsed.dt.normalize()
 
+def pivot4_dot_sales_actual(frame, report_date, business_group="Semua Bisnis Group", date_values=None):
+    """Match Pivot Table 4: sum Sales Value Gross by transaction date and Business Group."""
+    sales_col=col(frame,"sales"); date_col=col(frame,"date"); bg_col=col(frame,"business_group")
+    if not sales_col or not date_col:
+        return 0.0,0
+    dates=date_values if date_values is not None else transaction_dates(frame,date_col)
+    day_mask=dates.dt.date.eq(report_date)
+    selected=frame.loc[day_mask,[sales_col]+([bg_col] if bg_col else [])].copy()
+    if selected.empty:
+        return 0.0,0
+    selected["_gross"]=numeric_sales_values(selected[sales_col]).to_numpy()
+    if bg_col:
+        selected["_business_group"]=selected[bg_col].astype("string").str.strip().fillna("")
+        pivot4=selected.groupby("_business_group",dropna=False)["_gross"].sum()
+        if business_group!="Semua Bisnis Group":
+            group_key=str(business_group).strip()
+            actual=float(pivot4.get(group_key,0.0))
+            row_count=int(selected["_business_group"].eq(group_key).sum())
+        else:
+            actual=float(pivot4.sum())
+            row_count=len(selected)
+    else:
+        actual=float(selected["_gross"].sum()); row_count=len(selected)
+    return actual,row_count
+
 def weekly_program_performance(scoped,metric,selected,calendar_path):
     """Return title/program actuals for the current company week and weeks in scope."""
     calendar=read_file(calendar_path) if calendar_path and Path(calendar_path).exists() else None
@@ -6607,6 +6632,7 @@ elif main_section=="Report":
         _dot_target_col=col(df,"target_value")
         dot_daily_sales_actual=0.0
         dot_monthly_target=0.0
+        _dot_available_date_rows=0
         if _dot_date_col:
             _dot_dates=transaction_dates(df,_dot_date_col)
             _dot_month_mask=_dot_dates.dt.year.eq(report_date.year)&_dot_dates.dt.month.eq(report_date.month)
@@ -6616,7 +6642,9 @@ elif main_section=="Report":
                 _dot_month_mask &= _dot_bg_match
                 _dot_day_mask &= _dot_bg_match
             if _dot_sales_col:
-                dot_daily_sales_actual=float(numeric_sales_values(df.loc[_dot_day_mask,_dot_sales_col]).sum())
+                dot_daily_sales_actual,_dot_available_date_rows=pivot4_dot_sales_actual(
+                    df,report_date,daily_business_group,date_values=_dot_dates
+                )
             if _dot_target_col:
                 dot_monthly_target=float(numeric_sales_values(df.loc[_dot_month_mask,_dot_target_col]).sum())
         dot_target=dot_monthly_target*0.05
@@ -6627,7 +6655,9 @@ elif main_section=="Report":
         with _dot_metrics[1]: st.metric("DOT · Target",f"{dot_target:,.0f}")
         with _dot_metrics[2]: dot_achievement=dot_actual/dot_target*100 if dot_target else None; st.metric("DOT · A/T",f"{dot_achievement:.1f}%" if dot_achievement is not None else "—")
         dot_reason=st.text_area("Reason tidak on target DOT",value=_daily_report_settings.get("dot_reason",""),height=90,key=f"daily_dot_reason_{report_date_key}",placeholder="Isi penyebab DOT belum mencapai target.")
-        st.caption(f"Bisnis Group report: {daily_business_group}. Target DOT = 5% target bulanan; Actual = Sales Value Gross pada tanggal report.")
+        st.caption(f"Bisnis Group report: {daily_business_group}. Target DOT = 5% target bulanan; Actual mengikuti SUM Sales Value Gross Pivot Table 4 pada {report_date:%d/%m/%Y}.")
+        if _dot_sales_col and _dot_date_col and _dot_available_date_rows==0:
+            st.warning(f"Tidak ditemukan transaksi bertanggal {report_date:%d/%m/%Y} pada sumber data yang sedang dimuat. Periksa pembaruan database bulanan dari Drive.")
 
         st.markdown("##### KUM")
         st.caption(f"Kumulatif tanggal 1–{report_date:%d/%m/%Y} · Bisnis Group: {daily_business_group}.")
