@@ -3337,6 +3337,7 @@ with st.sidebar:
                 # Set a flag so only Drive metadata/listing caches are cleared
                 # after their functions are defined later in this script.
                 st.session_state["_force_drive_metadata_refresh"]=True
+                st.session_state["_force_drive_data_refresh"]=True
                 st.rerun()
         else:
             source=st.file_uploader("Ganti database untuk sesi ini (opsional)",type=["xlsx","xls"],key="db")
@@ -3510,18 +3511,21 @@ def _google_drive_monthly_files(root_folder_id, branch_code, account_fingerprint
         key=lambda item:item.get("name",""),
     )
 
-def _download_drive_monthly_files(files, destination, service_account_info):
-    """Download changed month files one at a time and keep a local reusable copy."""
+def _download_drive_monthly_files(files, destination, service_account_info, force_refresh_latest=False):
+    """Download changed month files; optionally force the newest workbook on manual refresh."""
     import uuid
     session=None
     destination=Path(destination); destination.mkdir(parents=True,exist_ok=True)
     paths=[]; signatures=[]
+    latest_xlsx=max((Path(str(item["name"])).name for item in files if str(item.get("name","")).lower().endswith(".xlsx")),default="")
     for item in files:
         name=Path(str(item["name"])).name
         local_path=destination/name
         version=f"{item.get('modifiedTime','')}:{item.get('size','')}"
         marker=local_path.with_suffix(local_path.suffix+".version")
-        if not (local_path.exists() and marker.exists() and marker.read_text(encoding="utf-8")==version):
+        cached_version=marker.read_text(encoding="utf-8") if marker.exists() else ""
+        force_this_file=force_refresh_latest and name==latest_xlsx
+        if force_this_file or not (local_path.exists() and cached_version==version):
             if session is None:
                 from google.oauth2.service_account import Credentials
                 from google.auth.transport.requests import AuthorizedSession
@@ -3898,6 +3902,7 @@ def load_program_targets():
                 pieces.append(fallback)
     return pd.concat(pieces,ignore_index=True,sort=False) if pieces else base
 
+_force_drive_download=bool(st.session_state.pop("_force_drive_data_refresh",False))
 if st.session_state.pop("_force_drive_metadata_refresh",False):
     _google_drive_metadata.clear()
     _google_drive_monthly_files.clear()
@@ -3915,7 +3920,11 @@ if _data_source_mode=="Google Drive · spreadsheet bulanan":
         )
         # Daftar periode tetap digunakan internal; tidak ditampilkan pada dashboard.
         _monthly_dir=APP_DIR/".remote_database"/"monthly"/ACTIVE_BRANCH_CODE
-        _monthly_paths,_monthly_signature=_download_drive_monthly_files(_monthly_files,_monthly_dir,_gcp_account)
+        _monthly_paths,_monthly_signature=_download_drive_monthly_files(
+            _monthly_files,_monthly_dir,_gcp_account,force_refresh_latest=_force_drive_download
+        )
+        if _force_drive_download:
+            _monthly_signature+=f"|manual-refresh:{hashlib.sha256(os.urandom(16)).hexdigest()}"
         if not _monthly_paths:
             raise FileNotFoundError(f"Belum ada spreadsheet bulanan untuk cabang {ACTIVE_BRANCH_CODE} di Google Drive.")
         else:
@@ -5245,13 +5254,20 @@ def transaction_dates(frame,date_column):
         parsed=parsed.where(~use_alternative,alternative)
     return parsed.dt.normalize()
 
+def transaction_date_range_mask(frame,date_column,start_date,end_date,date_values=None):
+    """Build one normalized inclusive date mask for DOT and discipline EC calculations."""
+    dates=date_values if date_values is not None else transaction_dates(frame,date_column)
+    start=pd.Timestamp(start_date).normalize()
+    end=pd.Timestamp(end_date).normalize()
+    return dates.between(start,end,inclusive="both"),dates
+
 def pivot4_dot_sales_actual(frame, report_date, business_group="Semua Bisnis Group", date_values=None):
     """Match Pivot Table 4: sum Sales Value Gross by transaction date and Business Group."""
     sales_col=col(frame,"sales"); date_col=col(frame,"date"); bg_col=col(frame,"business_group")
     if not sales_col or not date_col:
         return 0.0,0
     dates=date_values if date_values is not None else transaction_dates(frame,date_col)
-    day_mask=dates.dt.date.eq(report_date)
+    day_mask,_=transaction_date_range_mask(frame,date_col,report_date,report_date,date_values=dates)
     selected=frame.loc[day_mask,[sales_col]+([bg_col] if bg_col else [])].copy()
     if selected.empty:
         return 0.0,0
@@ -6563,8 +6579,9 @@ elif main_section=="Report":
             if not (_salesperson_col and _sales_col and _transaction_date_col):
                 return {},False
             _work=df.copy()
-            _dates=transaction_dates(_work,_transaction_date_col)
-            _mask=_dates.dt.date.ge(period_start)&_dates.dt.date.le(period_end)
+            _mask,_dates=transaction_date_range_mask(
+                _work,_transaction_date_col,period_start,period_end
+            )
             if _daily_bg_col and daily_business_group!="Semua Bisnis Group":
                 _mask &= _work[_daily_bg_col].astype(str).str.strip().eq(daily_business_group)
             _amounts=numeric_sales_values(_work[_sales_col])
@@ -6634,9 +6651,14 @@ elif main_section=="Report":
         dot_monthly_target=0.0
         _dot_available_date_rows=0
         if _dot_date_col:
-            _dot_dates=transaction_dates(df,_dot_date_col)
-            _dot_month_mask=_dot_dates.dt.year.eq(report_date.year)&_dot_dates.dt.month.eq(report_date.month)
-            _dot_day_mask=_dot_month_mask&_dot_dates.dt.date.eq(report_date)
+            _month_start=report_date.replace(day=1)
+            _month_end=(pd.Timestamp(_month_start)+pd.offsets.MonthEnd(0)).date()
+            _dot_month_mask,_dot_dates=transaction_date_range_mask(
+                df,_dot_date_col,_month_start,_month_end
+            )
+            _dot_day_mask,_=transaction_date_range_mask(
+                df,_dot_date_col,report_date,report_date,date_values=_dot_dates
+            )
             if _dot_bg_col and daily_business_group!="Semua Bisnis Group":
                 _dot_bg_match=df[_dot_bg_col].astype(str).str.strip().eq(daily_business_group)
                 _dot_month_mask &= _dot_bg_match
