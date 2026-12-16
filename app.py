@@ -5250,7 +5250,8 @@ def transaction_dates(frame,date_column):
         alternative=pd.to_datetime(raw,errors="coerce",dayfirst=False)
         dayfirst_matches=parsed.dt.year.eq(years)&parsed.dt.month.eq(month_values)
         alternative_matches=alternative.dt.year.eq(years)&alternative.dt.month.eq(month_values)
-        use_alternative=(~dayfirst_matches&alternative_matches).fillna(False)
+        # Missing/invalid day-first parses (common for ISO dates after day 12) must fall back too.
+        use_alternative=(~dayfirst_matches.fillna(False)&alternative_matches.fillna(False))
         parsed=parsed.where(~use_alternative,alternative)
     return parsed.dt.normalize()
 
